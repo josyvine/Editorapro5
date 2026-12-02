@@ -464,14 +464,22 @@ fun SettingsScreen(
                     }
                 }
 
+                val pickerMimeTypes = remember {
+                    arrayOf(
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "application/octet-stream",
+                        "*/*"
+                    )
+                }
                 CustomVisionModelsSection(
                     photoInfo = state.customPhotoModelInfo,
                     videoInfo = state.customVideoModelInfo,
                     isImporting = state.isImportingCustomModel,
                     statusText = state.customModelStatusText,
-                    onPickPhotoModel = { photoModelPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                    onPickPhotoModel = { photoModelPicker.launch(pickerMimeTypes) },
                     onRemovePhotoModel = { onRemoveCustomModel(CustomVisionModelType.PHOTO_DETAIL) },
-                    onPickVideoModel = { videoModelPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                    onPickVideoModel = { videoModelPicker.launch(pickerMimeTypes) },
                     onRemoveVideoModel = { onRemoveCustomModel(CustomVisionModelType.VIDEO_TRACKING) }
                 )
 
@@ -534,7 +542,7 @@ private fun CustomVisionModelsSection(
             pillTag = "custom_vision_badge"
         )
         Text(
-            text = "Import optional ONNX models from storage into app sandbox without bloating the APK. Only one slot memory-maps on demand (0 MB RAM when dormant), with automatic EdgeSAM → MediaPipe fallback.",
+            text = "Import optional .onnx or .zip (encoder+decoder) models from storage into app sandbox without bloating the APK. Only one slot memory-maps on demand (0 MB RAM when dormant), with automatic EdgeSAM → MediaPipe fallback.",
             color = EditoraTextMuted,
             fontSize = 12.sp,
             lineHeight = 16.sp
@@ -569,7 +577,7 @@ private fun CustomVisionModelsSection(
 
         CustomModelSlotCard(
             title = "Slot 1 • Photo Detail Cutout",
-            subtitle = "Light HQ-SAM / HQ-SAM (.onnx) — fine hair flyaways, jewelry, lace & fabric folds on still photos.",
+            subtitle = "Light HQ-SAM / HQ-SAM (.onnx or .zip) — fine hair flyaways, jewelry, lace & fabric folds on still photos.",
             info = photoInfo,
             isImporting = isImporting,
             importButtonTag = "custom_photo_import_btn",
@@ -580,7 +588,7 @@ private fun CustomVisionModelsSection(
 
         CustomModelSlotCard(
             title = "Slot 2 • Video Motion Tracking",
-            subtitle = "SAM 2.1 Tiny INT8 (.onnx) — temporal memory attention to prevent subject drift & boundary jitter on videos.",
+            subtitle = "SAM 2.1 Tiny (.onnx or .zip) — high-res temporal tracking to reduce subject drift & boundary jitter on videos.",
             info = videoInfo,
             isImporting = isImporting,
             importButtonTag = "custom_video_import_btn",
@@ -603,6 +611,7 @@ private fun CustomModelSlotCard(
     onRemove: () -> Unit
 ) {
     val hasModel = info != null && info.filePath.isNotBlank()
+    val isPair = !info?.decoderFilePath.isNullOrBlank()
     val hasError = !info?.errorMsg.isNullOrBlank()
     val pillText = when {
         hasError && !hasModel -> "Invalid"
@@ -682,7 +691,7 @@ private fun CustomModelSlotCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "${"%.1f".format(info.fileSizeMb)} MB",
+                            text = "${if (isPair) "2-Part • " else ""}${"%.1f".format(info.fileSizeMb)} MB",
                             style = EditoraMonoStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
                             color = EditoraSuccessGreen
                         )
@@ -704,7 +713,7 @@ private fun CustomModelSlotCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 EditoraButton(
-                    text = if (hasModel) "Replace .onnx" else "Import .onnx",
+                    text = if (hasModel) "Replace .onnx / .zip" else "Import .onnx / .zip",
                     onClick = onImport,
                     enabled = !isImporting,
                     tone = EditoraButtonTone.PRIMARY,
