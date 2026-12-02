@@ -54,6 +54,12 @@ data class AppState(
     val exportFps: Int = 30,
     val maxCanvasEdge: Int = 1080,
 
+    // Custom On-Demand Vision Models (Dual Slots)
+    val customPhotoModelInfo: CustomVisionModelInfo? = null,
+    val customVideoModelInfo: CustomVisionModelInfo? = null,
+    val isImportingCustomModel: Boolean = false,
+    val customModelStatusText: String = "",
+
     // Step 1: Reference
     val refSourceType: ReferenceSourceType = ReferenceSourceType.NONE,
     val refFile: File? = null,
