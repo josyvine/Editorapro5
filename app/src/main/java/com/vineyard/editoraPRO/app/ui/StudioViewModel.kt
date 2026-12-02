@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.util.Patterns
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
@@ -14,6 +15,8 @@ import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
 import com.vineyard.editoraPRO.app.data.model.AppState
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
 import com.vineyard.editoraPRO.app.data.model.ClipTrackingReport
+import com.vineyard.editoraPRO.app.data.model.CustomVisionModelInfo
+import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
 import com.vineyard.editoraPRO.app.data.model.GeminiPart
 import com.vineyard.editoraPRO.app.data.model.MainTab
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
@@ -44,6 +47,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -105,10 +109,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var exportJob: Job? = null
     private var bakedPinIds: List<String> = emptyList()
 
+    init {
+        syncCustomModelsToSegmenter()
+    }
+
     private fun createInitialState(): AppState {
         val provider = prefs.getProviderMode()
         val recoveredCrash = crashManager.loadOrRecoverCrashReport()
         val lastSnapshot = crashManager.getLatestSnapshot()
+        val customPhotoInfo = resolveSavedCustomModelInfo(CustomVisionModelType.PHOTO_DETAIL)
+        val customVideoInfo = resolveSavedCustomModelInfo(CustomVisionModelType.VIDEO_TRACKING)
         val base = AppState(
             apiProvider = provider,
             thinkingLevel = prefs.getThinkingLevel(),
@@ -124,7 +134,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             estimateCostInFreeTier = prefs.getEstimateCostInFreeTier(),
             lifetimeTotalTokens = prefs.getLifetimeTotalTokens(),
             lifetimeTotalCostUsd = prefs.getLifetimeTotalCostUsd(),
-            persistedCrashReport = recoveredCrash
+            persistedCrashReport = recoveredCrash,
+            customPhotoModelInfo = customPhotoInfo,
+            customVideoModelInfo = customVideoInfo
         )
         return if (recoveredCrash != null) {
             base.copy(
@@ -385,6 +397,253 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val safe = if (edge == 720) 720 else 1080
         prefs.setMaxCanvasEdge(safe)
         _uiState.update { it.copy(maxCanvasEdge = safe) }
+    }
+
+    // ---- Custom Vision Models (Dual On-Demand ONNX Slots) ----
+
+    fun importCustomModel(uri: Uri, type: CustomVisionModelType) {
+        val cur = _uiState.value
+        if (cur.isImportingCustomModel) {
+            showToast("A custom model import is already in progress.")
+            return
+        }
+        if (cur.isExporting || cur.isBuildingPreviewProxy) {
+            showToast("Wait for current render/export to finish before importing a model.")
+            return
+        }
+
+        val slotLabel = customSlotLabel(type)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isImportingCustomModel = true,
+                    customModelStatusText = "Copying $slotLabel ONNX model..."
+                )
+            }
+            var tempFile: File? = null
+            try {
+                val copyResult = withContext(Dispatchers.IO) {
+                    val displayName = queryDisplayFileName(uri)
+                    if (!displayName.lowercase(Locale.US).endsWith(".onnx")) {
+                        throw IllegalArgumentException("Please select a valid .onnx model file.")
+                    }
+                    val modelsDir = File(app.filesDir, "custom_models").apply { mkdirs() }
+                    val staged = File(modelsDir, "${customSlotFileName(type)}.tmp")
+                    tempFile = staged
+
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        staged.outputStream().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                ensureActive()
+                                val bytesRead = input.read(buffer)
+                                if (bytesRead <= 0) break
+                                output.write(buffer, 0, bytesRead)
+                            }
+                            output.flush()
+                        }
+                    } ?: throw IllegalStateException("Unable to read the selected ONNX file.")
+
+                    if (!staged.exists() || staged.length() <= 1024L) {
+                        throw IllegalStateException("Selected ONNX file is empty or unreadable.")
+                    }
+                    displayName to staged
+                }
+
+                val displayName = copyResult.first
+                val stagedFile = copyResult.second
+
+                _uiState.update {
+                    it.copy(customModelStatusText = "Validating $slotLabel ONNX graph...")
+                }
+
+                val validation = services.smartSegmenter.validateCustomModel(stagedFile.absolutePath, type)
+                if (!validation.isValid) {
+                    throw IllegalStateException(validation.errorMsg ?: "ONNX graph validation failed.")
+                }
+
+                val finalFile = withContext(Dispatchers.IO) {
+                    val modelsDir = File(app.filesDir, "custom_models").apply { mkdirs() }
+                    val target = File(modelsDir, customSlotFileName(type))
+                    if (target.exists()) target.delete()
+                    if (!stagedFile.renameTo(target)) {
+                        stagedFile.copyTo(target, overwrite = true)
+                        stagedFile.delete()
+                    }
+                    tempFile = null
+                    target
+                }
+
+                val sizeMb = finalFile.length() / (1024f * 1024f)
+                prefs.saveCustomModel(type, finalFile.absolutePath, displayName)
+                services.smartSegmenter.setCustomModelPath(type, finalFile.absolutePath)
+                services.quickJsRunner.clearVisionCaches()
+
+                val info = CustomVisionModelInfo(
+                    type = type,
+                    fileName = displayName,
+                    filePath = finalFile.absolutePath,
+                    fileSizeMb = sizeMb,
+                    isLoaded = false,
+                    errorMsg = null
+                )
+                _uiState.update { st ->
+                    when (type) {
+                        CustomVisionModelType.PHOTO_DETAIL -> st.copy(
+                            customPhotoModelInfo = info,
+                            isImportingCustomModel = false,
+                            customModelStatusText = "$slotLabel ready (${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
+                        )
+                        CustomVisionModelType.VIDEO_TRACKING -> st.copy(
+                            customVideoModelInfo = info,
+                            isImportingCustomModel = false,
+                            customModelStatusText = "$slotLabel ready (${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
+                        )
+                    }
+                }
+                appendLog("Imported $slotLabel model: $displayName (${"%.1f".format(sizeMb)} MB). ${validation.summary}")
+                showToast("$slotLabel imported! Ready on demand.")
+            } catch (ce: CancellationException) {
+                tempFile?.let { runCatching { if (it.exists()) it.delete() } }
+                _uiState.update {
+                    it.copy(
+                        isImportingCustomModel = false,
+                        customModelStatusText = "$slotLabel import cancelled."
+                    )
+                }
+                throw ce
+            } catch (err: Throwable) {
+                tempFile?.let { runCatching { if (it.exists()) it.delete() } }
+                val errMsg = err.message ?: "Failed to import ONNX model."
+                _uiState.update { st ->
+                    val existing = when (type) {
+                        CustomVisionModelType.PHOTO_DETAIL -> st.customPhotoModelInfo
+                        CustomVisionModelType.VIDEO_TRACKING -> st.customVideoModelInfo
+                    }
+                    val updatedSlot = if (existing != null && File(existing.filePath).exists()) {
+                        existing.copy(errorMsg = errMsg)
+                    } else {
+                        CustomVisionModelInfo(
+                            type = type,
+                            fileName = "",
+                            filePath = "",
+                            fileSizeMb = 0f,
+                            isLoaded = false,
+                            errorMsg = errMsg
+                        )
+                    }
+                    when (type) {
+                        CustomVisionModelType.PHOTO_DETAIL -> st.copy(
+                            customPhotoModelInfo = updatedSlot,
+                            isImportingCustomModel = false,
+                            customModelStatusText = "$slotLabel error: $errMsg"
+                        )
+                        CustomVisionModelType.VIDEO_TRACKING -> st.copy(
+                            customVideoModelInfo = updatedSlot,
+                            isImportingCustomModel = false,
+                            customModelStatusText = "$slotLabel error: $errMsg"
+                        )
+                    }
+                }
+                appendLog("$slotLabel import error: $errMsg")
+                showToast("Model import failed: $errMsg")
+            }
+        }
+    }
+
+    fun removeCustomModel(type: CustomVisionModelType) {
+        val cur = _uiState.value
+        if (cur.isImportingCustomModel) return
+        if (cur.isExporting || cur.isBuildingPreviewProxy) {
+            showToast("Wait for current render/export to finish before removing a model.")
+            return
+        }
+
+        val slotLabel = customSlotLabel(type)
+        viewModelScope.launch {
+            val prevPath = when (type) {
+                CustomVisionModelType.PHOTO_DETAIL -> _uiState.value.customPhotoModelInfo?.filePath
+                CustomVisionModelType.VIDEO_TRACKING -> _uiState.value.customVideoModelInfo?.filePath
+            }.orEmpty()
+
+            services.smartSegmenter.setCustomModelPath(type, null)
+            services.quickJsRunner.clearVisionCaches()
+
+            withContext(Dispatchers.IO) {
+                if (prevPath.isNotBlank()) {
+                    runCatching { File(prevPath).delete() }
+                }
+                val slotFile = File(File(app.filesDir, "custom_models"), customSlotFileName(type))
+                if (slotFile.exists()) {
+                    runCatching { slotFile.delete() }
+                }
+            }
+            prefs.clearCustomModel(type)
+
+            _uiState.update { st ->
+                when (type) {
+                    CustomVisionModelType.PHOTO_DETAIL -> st.copy(
+                        customPhotoModelInfo = null,
+                        customModelStatusText = "$slotLabel removed — built-in EdgeSAM fallback active."
+                    )
+                    CustomVisionModelType.VIDEO_TRACKING -> st.copy(
+                        customVideoModelInfo = null,
+                        customModelStatusText = "$slotLabel removed — built-in EdgeSAM fallback active."
+                    )
+                }
+            }
+            appendLog("Removed $slotLabel model — falling back to built-in EdgeSAM → MediaPipe.")
+            showToast("$slotLabel removed")
+        }
+    }
+
+    private fun syncCustomModelsToSegmenter() {
+        val st = _uiState.value
+        services.smartSegmenter.configureCustomModels(
+            photoPath = st.customPhotoModelInfo?.filePath?.takeIf { it.isNotBlank() },
+            videoPath = st.customVideoModelInfo?.filePath?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    private fun resolveSavedCustomModelInfo(type: CustomVisionModelType): CustomVisionModelInfo? {
+        val path = prefs.getCustomModelPath(type)
+        if (path.isBlank()) return null
+        val file = File(path)
+        if (!file.exists() || file.length() <= 1024L) {
+            prefs.clearCustomModel(type)
+            return null
+        }
+        val savedName = prefs.getCustomModelName(type).ifBlank { file.name }
+        return CustomVisionModelInfo(
+            type = type,
+            fileName = savedName,
+            filePath = file.absolutePath,
+            fileSizeMb = file.length() / (1024f * 1024f),
+            isLoaded = false,
+            errorMsg = null
+        )
+    }
+
+    private fun queryDisplayFileName(uri: Uri): String {
+        val queried = runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+            }
+        }.getOrNull()
+        return queried?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "custom_model.onnx"
+    }
+
+    private fun customSlotFileName(type: CustomVisionModelType): String = when (type) {
+        CustomVisionModelType.PHOTO_DETAIL -> "custom_photo_detail.onnx"
+        CustomVisionModelType.VIDEO_TRACKING -> "custom_video_tracking.onnx"
+    }
+
+    private fun customSlotLabel(type: CustomVisionModelType): String = when (type) {
+        CustomVisionModelType.PHOTO_DETAIL -> "Photo Detail Model"
+        CustomVisionModelType.VIDEO_TRACKING -> "Video Tracking Model"
     }
 
     // ---- Token Usage & Pricing Management ----
