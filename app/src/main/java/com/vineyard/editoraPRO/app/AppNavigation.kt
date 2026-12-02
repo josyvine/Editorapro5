@@ -212,7 +212,9 @@ fun AppNavigation(
                                 onSavePricingOverride = viewModel::saveModelPricingOverride,
                                 onResetPricingOverride = viewModel::resetModelPricingOverride,
                                 onClearEditUsage = viewModel::clearCurrentEditUsage,
-                                onResetLifetimeUsage = viewModel::resetLifetimeUsage
+                                onResetLifetimeUsage = viewModel::resetLifetimeUsage,
+                                onImportCustomModel = viewModel::importCustomModel,
+                                onRemoveCustomModel = viewModel::removeCustomModel
                             )
                             MainTab.HELP -> HelpScreen(
                                 isSendingContact = state.isSendingContact,
