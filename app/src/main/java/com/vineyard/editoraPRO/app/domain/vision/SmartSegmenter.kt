@@ -33,8 +33,6 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
-import java.nio.ShortBuffer
-import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -61,16 +59,18 @@ data class MaskResult(
 data class CustomModelValidationResult(
     val isValid: Boolean,
     val errorMsg: String? = null,
-    val summary: String = ""
+    val summary: String = "",
+    val resolvedEncoderPath: String? = null,
+    val resolvedDecoderPath: String? = null
 )
 
 /**
- * 5-Model Cooperative Vision Engine + Dual On-Demand Custom ONNX Slots:
+ * 5-Model Cooperative Vision Engine + Dual On-Demand Custom ONNX / ZIP Slots:
  * - Tier 1 (Fast All-People MediaPipe): deeplab_v3.tflite (class 15) + selfie_multiclass_256x256.tflite (1 - class 0) with selfie-prioritized fusion.
  * - Tier 2 (Zero-Click Detection & Promptable HD Cutout): efficientdet_lite0.tflite + edge_sam_3x_encoder.onnx + edge_sam_3x_decoder.onnx.
- * - Optional Dual Custom Slots (Mutually Exclusive Lazy Loading):
+ * - Optional Dual Custom Slots (Mutually Exclusive Lazy Loading, single .onnx OR 2-part encoder+decoder .onnx pair):
  *     * Slot 1 (Photo Detail): Light HQ-SAM / HQ-SAM ONNX (loaded only when isImage == true).
- *     * Slot 2 (Video Tracking): SAM 2.1 Tiny INT8 ONNX (loaded only when isImage == false).
+ *     * Slot 2 (Video Tracking): SAM 2.1 Tiny ONNX (loaded only when isImage == false).
  * - Interactive Mask Refiner: Bidirectional tracking + EdgeSAM/Custom point prompt injection + local color-aware circle snapping.
  */
 class SmartSegmenter(
@@ -107,6 +107,52 @@ class SmartSegmenter(
             get() = coordsInputName != null || boxesInputName != null || origSizeInputName != null
     }
 
+    private data class CustomEncoderSpec(
+        val imageInputName: String,
+        val imageInputType: OnnxJavaType,
+        val isNchw: Boolean,
+        val inputW: Int,
+        val inputH: Int,
+        val outputNames: List<String>
+    )
+
+    private data class CustomDecoderSpec(
+        val embeddingInputs: Map<String, TensorInfo>,
+        val coordsInputName: String?,
+        val coordsInputType: OnnxJavaType?,
+        val labelsInputName: String?,
+        val labelsInputType: OnnxJavaType?,
+        val boxesInputName: String?,
+        val boxesInputType: OnnxJavaType?,
+        val boxesRank: Int,
+        val maskInputName: String?,
+        val maskInputType: OnnxJavaType?,
+        val maskInputH: Int,
+        val maskInputW: Int,
+        val hasMaskInputName: String?,
+        val hasMaskInputType: OnnxJavaType?,
+        val hasMaskInputRank: Int,
+        val origSizeInputName: String?,
+        val origSizeInputType: OnnxJavaType?,
+        val origSizeRank: Int,
+        val maskOutputName: String,
+        val scoreOutputName: String?
+    )
+
+    private data class CustomPairBundle(
+        val encoderSession: OrtSession,
+        val encoderSpec: CustomEncoderSpec,
+        val decoderSession: OrtSession,
+        val decoderSpec: CustomDecoderSpec,
+        val encoderToDecoderMap: Map<String, String>
+    )
+
+    private data class CachedCustomPairEmbedding(
+        val frameHash: Int,
+        val modelSig: Int,
+        val outputs: Map<String, Pair<FloatArray, LongArray>>
+    )
+
     private val appContext = context.applicationContext
     private val initMutex = Mutex()
     private val inferMutex = Mutex()
@@ -119,17 +165,29 @@ class SmartSegmenter(
     private var samEncoderSession: OrtSession? = null
     private var samDecoderSession: OrtSession? = null
 
-    // Dual on-demand custom vision ONNX paths and mutually-exclusive sessions
+    // Dual on-demand custom vision ONNX paths (single file or encoder+decoder pair)
     @Volatile
     private var customPhotoModelPath: String? = null
 
     @Volatile
+    private var customPhotoDecoderPath: String? = null
+
+    @Volatile
     private var customVideoModelPath: String? = null
+
+    @Volatile
+    private var customVideoDecoderPath: String? = null
 
     private var customPhotoSession: OrtSession? = null
     private var customPhotoSpec: CustomOnnxSpec? = null
+    private var customPhotoPairBundle: CustomPairBundle? = null
+
     private var customVideoSession: OrtSession? = null
     private var customVideoSpec: CustomOnnxSpec? = null
+    private var customVideoPairBundle: CustomPairBundle? = null
+
+    // Single-frame embedding hold for active custom pair slot (speeds up Step 3 mask pins, cleared on slot unload)
+    private var lastCustomPairEmbedding: CachedCustomPairEmbedding? = null
 
     // Sequential temporal mask state for Slot 2 Video Tracking when mask_input is supported
     private var prevVideoLowResMask: FloatArray? = null
@@ -152,24 +210,39 @@ class SmartSegmenter(
     private val samSrcRect = Rect()
     private val samDstValidRect1024 = Rect()
 
-    fun configureCustomModels(photoPath: String?, videoPath: String?) {
+    fun configureCustomModels(
+        photoPath: String?,
+        videoPath: String?,
+        photoDecoderPath: String? = null,
+        videoDecoderPath: String? = null
+    ) {
         customPhotoModelPath = photoPath?.takeIf { it.isNotBlank() && File(it).exists() }
+        customPhotoDecoderPath = photoDecoderPath?.takeIf { it.isNotBlank() && File(it).exists() }
         customVideoModelPath = videoPath?.takeIf { it.isNotBlank() && File(it).exists() }
+        customVideoDecoderPath = videoDecoderPath?.takeIf { it.isNotBlank() && File(it).exists() }
+        lastCustomPairEmbedding = null
         resetTemporalVideoStateLocked()
     }
 
-    suspend fun setCustomModelPath(type: CustomVisionModelType, filePath: String?) {
+    suspend fun setCustomModelPath(
+        type: CustomVisionModelType,
+        filePath: String?,
+        decoderFilePath: String? = null
+    ) {
         val sanitized = filePath?.takeIf { it.isNotBlank() && File(it).exists() }
+        val sanitizedDec = decoderFilePath?.takeIf { it.isNotBlank() && File(it).exists() }
         inferMutex.withLock {
             initMutex.withLock {
                 when (type) {
                     CustomVisionModelType.PHOTO_DETAIL -> {
                         closeCustomPhotoSessionLocked()
                         customPhotoModelPath = sanitized
+                        customPhotoDecoderPath = sanitizedDec
                     }
                     CustomVisionModelType.VIDEO_TRACKING -> {
                         closeCustomVideoSessionLocked()
                         customVideoModelPath = sanitized
+                        customVideoDecoderPath = sanitizedDec
                         resetTemporalVideoStateLocked()
                     }
                 }
@@ -179,23 +252,36 @@ class SmartSegmenter(
     }
 
     fun isCustomSessionLoaded(type: CustomVisionModelType): Boolean = when (type) {
-        CustomVisionModelType.PHOTO_DETAIL -> customPhotoSession != null
-        CustomVisionModelType.VIDEO_TRACKING -> customVideoSession != null
+        CustomVisionModelType.PHOTO_DETAIL -> customPhotoSession != null || customPhotoPairBundle != null
+        CustomVisionModelType.VIDEO_TRACKING -> customVideoSession != null || customVideoPairBundle != null
     }
 
     /**
-     * Validates a user-imported ONNX file by opening a temporary OrtSession, verifying image input
-     * and mask output tensor compatibility, and immediately closing it (0 MB dormant RAM).
+     * Validates a single unified ONNX file OR a 2-file encoder+decoder ONNX pair cleanly on IO,
+     * auto-detecting which file is encoder and which is decoder, then immediately closing temporary sessions (0 MB RAM).
      */
     suspend fun validateCustomModel(
         filePath: String,
         type: CustomVisionModelType
+    ): CustomModelValidationResult = validateCustomModelPair(filePath, null, type)
+
+    suspend fun validateCustomModelPair(
+        primaryPath: String,
+        secondaryPath: String?,
+        type: CustomVisionModelType
     ): CustomModelValidationResult = withContext(Dispatchers.IO) {
-        val file = File(filePath)
-        if (!file.exists() || file.length() <= 1024L) {
+        val f1 = File(primaryPath)
+        if (!f1.exists() || f1.length() <= 1024L) {
             return@withContext CustomModelValidationResult(
                 isValid = false,
                 errorMsg = "Model file is missing or empty."
+            )
+        }
+        val f2 = secondaryPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (f2 != null && (!f2.exists() || f2.length() <= 1024L)) {
+            return@withContext CustomModelValidationResult(
+                isValid = false,
+                errorMsg = "Second ONNX model file in pair is missing or empty."
             )
         }
 
@@ -207,34 +293,72 @@ class SmartSegmenter(
             errorMsg = "ONNX Runtime environment could not be initialized."
         )
 
-        var tempSession: OrtSession? = null
+        var s1: OrtSession? = null
+        var s2: OrtSession? = null
         try {
-            val (session, loadErr) = createOrtSessionWithError(env, file, allowNnapi = false)
-            tempSession = session
-            if (session == null) {
+            val (sess1, err1) = createOrtSessionWithError(env, f1, allowNnapi = false)
+            s1 = sess1
+            if (sess1 == null) {
                 return@withContext CustomModelValidationResult(
                     isValid = false,
-                    errorMsg = loadErr ?: "Unable to parse ONNX model."
+                    errorMsg = err1 ?: "Unable to parse ONNX model (${f1.name})."
                 )
             }
-            val (spec, specErr) = inspectCustomGraph(session)
-            if (spec == null) {
+
+            if (f2 == null) {
+                val (spec, specErr) = inspectCustomGraph(sess1)
+                if (spec == null) {
+                    return@withContext CustomModelValidationResult(
+                        isValid = false,
+                        errorMsg = specErr ?: "Incompatible ONNX input/output graph."
+                    )
+                }
+                val modeDesc = if (spec.hasPromptInputs) "Promptable SAM" else "Image-to-Mask"
+                val layoutDesc = if (spec.isNchw) "NCHW" else "NHWC"
+                return@withContext CustomModelValidationResult(
+                    isValid = true,
+                    errorMsg = null,
+                    summary = "${type.name}: $modeDesc ($layoutDesc ${spec.inputW}x${spec.inputH}, ${spec.imageInputType})",
+                    resolvedEncoderPath = f1.absolutePath,
+                    resolvedDecoderPath = null
+                )
+            }
+
+            val (sess2, err2) = createOrtSessionWithError(env, f2, allowNnapi = false)
+            s2 = sess2
+            if (sess2 == null) {
                 return@withContext CustomModelValidationResult(
                     isValid = false,
-                    errorMsg = specErr ?: "Incompatible ONNX input/output graph."
+                    errorMsg = err2 ?: "Unable to parse ONNX model (${f2.name})."
                 )
             }
-            val modeDesc = if (spec.hasPromptInputs) "Promptable SAM" else "Image-to-Mask"
-            val layoutDesc = if (spec.isNchw) "NCHW" else "NHWC"
-            val summary = "${type.name}: $modeDesc ($layoutDesc ${spec.inputW}x${spec.inputH}, ${spec.imageInputType})"
-            CustomModelValidationResult(isValid = true, errorMsg = null, summary = summary)
+
+            val pairCheck = inspectEncoderDecoderPair(sess1, f1.absolutePath, sess2, f2.absolutePath)
+            if (pairCheck.errorMsg != null) {
+                return@withContext CustomModelValidationResult(
+                    isValid = false,
+                    errorMsg = pairCheck.errorMsg
+                )
+            }
+
+            val encSpec = pairCheck.encoderSpec!!
+            val decSpec = pairCheck.decoderSpec!!
+            val summary = "${type.name}: 2-Part SAM (${if (encSpec.isNchw) "NCHW" else "NHWC"} ${encSpec.inputW}x${encSpec.inputH}, ${decSpec.embeddingInputs.size} embed input(s))"
+            CustomModelValidationResult(
+                isValid = true,
+                errorMsg = null,
+                summary = summary,
+                resolvedEncoderPath = pairCheck.encoderPath,
+                resolvedDecoderPath = pairCheck.decoderPath
+            )
         } catch (err: Throwable) {
             CustomModelValidationResult(
                 isValid = false,
                 errorMsg = err.message ?: "Failed to validate ONNX model."
             )
         } finally {
-            runCatching { tempSession?.close() }
+            runCatching { s1?.close() }
+            runCatching { s2?.close() }
         }
     }
 
@@ -350,19 +474,41 @@ class SmartSegmenter(
     }
 
     private fun closeCustomPhotoSessionLocked() {
+        var closedAny = false
         if (customPhotoSession != null) {
             runCatching { customPhotoSession?.close() }
             customPhotoSession = null
             customPhotoSpec = null
+            closedAny = true
+        }
+        if (customPhotoPairBundle != null) {
+            runCatching { customPhotoPairBundle?.encoderSession?.close() }
+            runCatching { customPhotoPairBundle?.decoderSession?.close() }
+            customPhotoPairBundle = null
+            closedAny = true
+        }
+        if (closedAny) {
+            lastCustomPairEmbedding = null
             onLog("Custom Photo session unloaded (0 MB RAM).")
         }
     }
 
     private fun closeCustomVideoSessionLocked() {
+        var closedAny = false
         if (customVideoSession != null) {
             runCatching { customVideoSession?.close() }
             customVideoSession = null
             customVideoSpec = null
+            closedAny = true
+        }
+        if (customVideoPairBundle != null) {
+            runCatching { customVideoPairBundle?.encoderSession?.close() }
+            runCatching { customVideoPairBundle?.decoderSession?.close() }
+            customVideoPairBundle = null
+            closedAny = true
+        }
+        if (closedAny) {
+            lastCustomPairEmbedding = null
             resetTemporalVideoStateLocked()
             onLog("Custom Video session unloaded (0 MB RAM).")
         }
@@ -377,75 +523,140 @@ class SmartSegmenter(
         prevVideoOutH = 0
     }
 
-    private suspend fun ensureCustomSessionLocked(isImage: Boolean): Pair<OrtSession, CustomOnnxSpec>? = initMutex.withLock {
+    private sealed class ActiveCustomSlot {
+        data class Single(val session: OrtSession, val spec: CustomOnnxSpec) : ActiveCustomSlot()
+        data class Pair(val bundle: CustomPairBundle) : ActiveCustomSlot()
+    }
+
+    private suspend fun ensureCustomSessionLocked(isImage: Boolean): ActiveCustomSlot? = initMutex.withLock {
         if (ortEnv == null) {
             ortEnv = OrtEnvironment.getEnvironment()
         }
         val env = ortEnv ?: return@withLock null
 
         if (isImage) {
-            // Mutual exclusion: Slot 2 & built-in EdgeSAM stay dormant (0 MB RAM)
             closeCustomVideoSessionLocked()
             unloadEdgeSamLocked()
 
-            val path = customPhotoModelPath ?: return@withLock null
-            val existing = customPhotoSession
+            customPhotoPairBundle?.let { return@withLock ActiveCustomSlot.Pair(it) }
+            val existingSingle = customPhotoSession
             val existingSpec = customPhotoSpec
-            if (existing != null && existingSpec != null) {
-                return@withLock existing to existingSpec
+            if (existingSingle != null && existingSpec != null) {
+                return@withLock ActiveCustomSlot.Single(existingSingle, existingSpec)
             }
-            val file = File(path)
-            if (!file.exists()) {
-                customPhotoModelPath = null
-                return@withLock null
+
+            val path = customPhotoModelPath ?: return@withLock null
+            val decPath = customPhotoDecoderPath
+            if (!decPath.isNullOrBlank()) {
+                val bundle = loadCustomPairBundle(env, path, decPath, "Slot 1 Custom Photo")
+                    ?: return@withLock null
+                customPhotoPairBundle = bundle
+                return@withLock ActiveCustomSlot.Pair(bundle)
+            } else {
+                val file = File(path)
+                if (!file.exists()) {
+                    customPhotoModelPath = null
+                    return@withLock null
+                }
+                val (session, err) = createOrtSessionWithError(env, file, allowNnapi = true)
+                if (session == null) {
+                    onLog("Custom Photo model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
+                    return@withLock null
+                }
+                val (spec, specErr) = inspectCustomGraph(session)
+                if (spec == null) {
+                    runCatching { session.close() }
+                    onLog("Custom Photo graph invalid (${specErr ?: "unknown"}); falling back to EdgeSAM.")
+                    return@withLock null
+                }
+                customPhotoSession = session
+                customPhotoSpec = spec
+                onLog("Slot 1 Custom Photo mmap-loaded: ${file.name} (${spec.inputW}x${spec.inputH})")
+                return@withLock ActiveCustomSlot.Single(session, spec)
             }
-            val (session, err) = createOrtSessionWithError(env, file, allowNnapi = true)
-            if (session == null) {
-                onLog("Custom Photo model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
-                return@withLock null
-            }
-            val (spec, specErr) = inspectCustomGraph(session)
-            if (spec == null) {
-                runCatching { session.close() }
-                onLog("Custom Photo graph invalid (${specErr ?: "unknown"}); falling back to EdgeSAM.")
-                return@withLock null
-            }
-            customPhotoSession = session
-            customPhotoSpec = spec
-            onLog("Slot 1 Custom Photo mmap-loaded: ${file.name} (${spec.inputW}x${spec.inputH})")
-            session to spec
         } else {
-            // Mutual exclusion: Slot 1 & built-in EdgeSAM stay dormant (0 MB RAM)
             closeCustomPhotoSessionLocked()
             unloadEdgeSamLocked()
 
-            val path = customVideoModelPath ?: return@withLock null
-            val existing = customVideoSession
+            customVideoPairBundle?.let { return@withLock ActiveCustomSlot.Pair(it) }
+            val existingSingle = customVideoSession
             val existingSpec = customVideoSpec
-            if (existing != null && existingSpec != null) {
-                return@withLock existing to existingSpec
+            if (existingSingle != null && existingSpec != null) {
+                return@withLock ActiveCustomSlot.Single(existingSingle, existingSpec)
             }
-            val file = File(path)
-            if (!file.exists()) {
-                customVideoModelPath = null
-                return@withLock null
+
+            val path = customVideoModelPath ?: return@withLock null
+            val decPath = customVideoDecoderPath
+            if (!decPath.isNullOrBlank()) {
+                val bundle = loadCustomPairBundle(env, path, decPath, "Slot 2 Custom Video")
+                    ?: return@withLock null
+                customVideoPairBundle = bundle
+                return@withLock ActiveCustomSlot.Pair(bundle)
+            } else {
+                val file = File(path)
+                if (!file.exists()) {
+                    customVideoModelPath = null
+                    return@withLock null
+                }
+                val (session, err) = createOrtSessionWithError(env, file, allowNnapi = true)
+                if (session == null) {
+                    onLog("Custom Video model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
+                    return@withLock null
+                }
+                val (spec, specErr) = inspectCustomGraph(session)
+                if (spec == null) {
+                    runCatching { session.close() }
+                    onLog("Custom Video graph invalid (${specErr ?: "unknown"}); falling back to EdgeSAM.")
+                    return@withLock null
+                }
+                customVideoSession = session
+                customVideoSpec = spec
+                onLog("Slot 2 Custom Video mmap-loaded: ${file.name} (${spec.inputW}x${spec.inputH})")
+                return@withLock ActiveCustomSlot.Single(session, spec)
             }
-            val (session, err) = createOrtSessionWithError(env, file, allowNnapi = true)
-            if (session == null) {
-                onLog("Custom Video model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
-                return@withLock null
-            }
-            val (spec, specErr) = inspectCustomGraph(session)
-            if (spec == null) {
-                runCatching { session.close() }
-                onLog("Custom Video graph invalid (${specErr ?: "unknown"}); falling back to EdgeSAM.")
-                return@withLock null
-            }
-            customVideoSession = session
-            customVideoSpec = spec
-            onLog("Slot 2 Custom Video mmap-loaded: ${file.name} (${spec.inputW}x${spec.inputH})")
-            session to spec
         }
+    }
+
+    private fun loadCustomPairBundle(
+        env: OrtEnvironment,
+        encPath: String,
+        decPath: String,
+        label: String
+    ): CustomPairBundle? {
+        val encFile = File(encPath)
+        val decFile = File(decPath)
+        if (!encFile.exists() || !decFile.exists()) {
+            onLog("$label pair file missing; falling back to EdgeSAM.")
+            return null
+        }
+        val (encSession, encErr) = createOrtSessionWithError(env, encFile, allowNnapi = true)
+        if (encSession == null) {
+            onLog("$label encoder load failed (${encErr ?: "unknown"}); falling back to EdgeSAM.")
+            return null
+        }
+        val (decSession, decErr) = createOrtSessionWithError(env, decFile, allowNnapi = true)
+        if (decSession == null) {
+            runCatching { encSession.close() }
+            onLog("$label decoder load failed (${decErr ?: "unknown"}); falling back to EdgeSAM.")
+            return null
+        }
+        val pair = inspectEncoderDecoderPair(encSession, encFile.absolutePath, decSession, decFile.absolutePath)
+        if (pair.errorMsg != null || pair.encoderSpec == null || pair.decoderSpec == null) {
+            runCatching { encSession.close() }
+            runCatching { decSession.close() }
+            onLog("$label pair validation failed (${pair.errorMsg ?: "unknown"}); falling back to EdgeSAM.")
+            return null
+        }
+        val resolvedEncSess = if (pair.encoderPath == encFile.absolutePath) encSession else decSession
+        val resolvedDecSess = if (pair.decoderPath == decFile.absolutePath) decSession else encSession
+        onLog("$label 2-part pair mmap-loaded: ${File(pair.encoderPath!!).name} + ${File(pair.decoderPath!!).name} (${pair.encoderSpec.inputW}x${pair.encoderSpec.inputH})")
+        return CustomPairBundle(
+            encoderSession = resolvedEncSess,
+            encoderSpec = pair.encoderSpec,
+            decoderSession = resolvedDecSess,
+            decoderSpec = pair.decoderSpec,
+            encoderToDecoderMap = pair.embeddingMapping
+        )
     }
 
     private fun createOrtSession(env: OrtEnvironment, modelFile: File): OrtSession? {
@@ -483,6 +694,228 @@ class SmartSegmenter(
         }
     }
 
+    private data class PairInspectionResult(
+        val encoderPath: String? = null,
+        val decoderPath: String? = null,
+        val encoderSpec: CustomEncoderSpec? = null,
+        val decoderSpec: CustomDecoderSpec? = null,
+        val embeddingMapping: Map<String, String> = emptyMap(),
+        val errorMsg: String? = null
+    )
+
+    private fun inspectEncoderDecoderPair(
+        s1: OrtSession,
+        path1: String,
+        s2: OrtSession,
+        path2: String
+    ): PairInspectionResult {
+        val enc1 = inspectAsEncoder(s1)
+        val dec2 = inspectAsDecoder(s2)
+        if (enc1 != null && dec2 != null) {
+            val map = matchEncoderOutputsToDecoder(s1, dec2)
+            if (map != null) {
+                return PairInspectionResult(path1, path2, enc1, dec2, map, null)
+            }
+        }
+        val enc2 = inspectAsEncoder(s2)
+        val dec1 = inspectAsDecoder(s1)
+        if (enc2 != null && dec1 != null) {
+            val map = matchEncoderOutputsToDecoder(s2, dec1)
+            if (map != null) {
+                return PairInspectionResult(path2, path1, enc2, dec1, map, null)
+            }
+        }
+        return PairInspectionResult(
+            errorMsg = "Could not match an encoder + decoder ONNX pair (ensure one model takes an RGB image input and the other takes its embeddings + prompt coordinates)."
+        )
+    }
+
+    private fun inspectAsEncoder(session: OrtSession): CustomEncoderSpec? {
+        val inputs = session.inputInfo
+        val outputs = session.outputInfo
+        if (inputs.size != 1 || outputs.isEmpty()) return null
+        val (imgName, node) = inputs.entries.first()
+        val ti = node.info as? TensorInfo ?: return null
+        if (ti.type != OnnxJavaType.FLOAT && ti.type != OnnxJavaType.FLOAT16 && ti.type != OnnxJavaType.UINT8) return null
+        val s = ti.shape
+        if (s.size != 4) return null
+        val lower = imgName.lowercase()
+        if (lower.contains("mask") || lower.contains("embed") || lower.contains("point")) return null
+        val isNchw = !(s[3] == 3L && s[1] != 3L)
+        val rawH = if (isNchw) s[2] else s[1]
+        val rawW = if (isNchw) s[3] else s[2]
+        val inputH = if (rawH in 16L..2048L) rawH.toInt() else 1024
+        val inputW = if (rawW in 16L..2048L) rawW.toInt() else 1024
+        return CustomEncoderSpec(
+            imageInputName = imgName,
+            imageInputType = ti.type,
+            isNchw = isNchw,
+            inputW = inputW,
+            inputH = inputH,
+            outputNames = outputs.keys.toList()
+        )
+    }
+
+    private fun inspectAsDecoder(session: OrtSession): CustomDecoderSpec? {
+        val inputs = session.inputInfo
+        val outputs = session.outputInfo
+        if (inputs.isEmpty() || outputs.isEmpty()) return null
+
+        val embeddingInputs = mutableMapOf<String, TensorInfo>()
+        var coordsName: String? = null
+        var coordsType: OnnxJavaType? = null
+        var labelsName: String? = null
+        var labelsType: OnnxJavaType? = null
+        var boxesName: String? = null
+        var boxesType: OnnxJavaType? = null
+        var boxesRank = 0
+        var maskInName: String? = null
+        var maskInType: OnnxJavaType? = null
+        var maskInH = 256
+        var maskInW = 256
+        var hasMaskName: String? = null
+        var hasMaskType: OnnxJavaType? = null
+        var hasMaskRank = 1
+        var origSizeName: String? = null
+        var origSizeType: OnnxJavaType? = null
+        var origSizeRank = 1
+
+        for ((name, node) in inputs) {
+            val ti = node.info as? TensorInfo ?: return null
+            val lower = name.lowercase()
+            when {
+                lower in setOf("point_coords", "coords", "points", "input_points") -> {
+                    coordsName = name
+                    coordsType = ti.type
+                }
+                lower in setOf("point_labels", "labels", "input_labels") -> {
+                    labelsName = name
+                    labelsType = ti.type
+                }
+                lower in setOf("boxes", "box_coords", "bboxes", "input_boxes") -> {
+                    boxesName = name
+                    boxesType = ti.type
+                    boxesRank = ti.shape.size
+                }
+                lower in setOf("mask_input", "prev_mask", "low_res_mask_input") -> {
+                    maskInName = name
+                    maskInType = ti.type
+                    if (ti.shape.size == 4) {
+                        maskInH = if (ti.shape[2] in 16L..2048L) ti.shape[2].toInt() else 256
+                        maskInW = if (ti.shape[3] in 16L..2048L) ti.shape[3].toInt() else 256
+                    }
+                }
+                lower == "has_mask_input" -> {
+                    hasMaskName = name
+                    hasMaskType = ti.type
+                    hasMaskRank = ti.shape.size
+                }
+                lower in setOf("orig_im_size", "im_size", "original_size") -> {
+                    origSizeName = name
+                    origSizeType = ti.type
+                    origSizeRank = ti.shape.size
+                }
+                else -> {
+                    embeddingInputs[name] = ti
+                }
+            }
+        }
+
+        if (embeddingInputs.isEmpty() || (coordsName == null && boxesName == null)) {
+            return null
+        }
+
+        var maskOutName: String? = null
+        var scoreOutName: String? = null
+        var bestMaskScore = -1
+
+        for ((name, node) in outputs) {
+            val ti = node.info as? TensorInfo ?: continue
+            val shape = ti.shape
+            val lower = name.lowercase()
+            if ((shape.size == 2 && shape[1] in 1L..8L && (lower.contains("iou") || lower.contains("score"))) ||
+                (shape.size == 1 && shape[0] in 1L..8L && (lower.contains("iou") || lower.contains("score")))
+            ) {
+                if (scoreOutName == null) scoreOutName = name
+            }
+
+            val isValidMaskTensor = when (shape.size) {
+                4 -> shape[1] <= 16L
+                3 -> shape[0] <= 16L
+                2 -> shape[0] >= 16L && shape[1] >= 16L
+                else -> false
+            }
+            if (isValidMaskTensor) {
+                var priority = 1
+                if (lower.contains("mask") || lower.contains("alpha") || lower.contains("matte") || lower.contains("pred")) priority += 5
+                if (lower.contains("high_res") || lower == "masks") priority += 3
+                if (shape.size == 4) priority += 2
+                if (priority > bestMaskScore) {
+                    bestMaskScore = priority
+                    maskOutName = name
+                }
+            }
+        }
+
+        if (maskOutName == null) return null
+
+        return CustomDecoderSpec(
+            embeddingInputs = embeddingInputs,
+            coordsInputName = coordsName,
+            coordsInputType = coordsType,
+            labelsInputName = labelsName,
+            labelsInputType = labelsType,
+            boxesInputName = boxesName,
+            boxesInputType = boxesType,
+            boxesRank = boxesRank,
+            maskInputName = maskInName,
+            maskInputType = maskInType,
+            maskInputH = maskInH,
+            maskInputW = maskInW,
+            hasMaskInputName = hasMaskName,
+            hasMaskInputType = hasMaskType,
+            hasMaskInputRank = hasMaskRank,
+            origSizeInputName = origSizeName,
+            origSizeInputType = origSizeType,
+            origSizeRank = origSizeRank,
+            maskOutputName = maskOutName,
+            scoreOutputName = scoreOutName
+        )
+    }
+
+    private fun matchEncoderOutputsToDecoder(
+        encoder: OrtSession,
+        decoderSpec: CustomDecoderSpec
+    ): Map<String, String>? {
+        val encOutputs = encoder.outputInfo.keys.toList()
+        val decEmbKeys = decoderSpec.embeddingInputs.keys.toList()
+        if (encOutputs.isEmpty() || decEmbKeys.isEmpty()) return null
+
+        val result = mutableMapOf<String, String>() // decInputName -> encOutputName
+        for (decName in decEmbKeys) {
+            val decLower = decName.lowercase()
+            val exact = encOutputs.firstOrNull { it == decName }
+            val caseInsensitive = exact ?: encOutputs.firstOrNull { it.equals(decName, ignoreCase = true) }
+            val alias = caseInsensitive ?: when {
+                decLower in setOf("image_embeddings", "image_embed", "embeddings", "img_embed") ->
+                    encOutputs.firstOrNull {
+                        val el = it.lowercase()
+                        el in setOf("image_embeddings", "image_embed", "embeddings", "img_embed")
+                    }
+                decLower in setOf("interm_embeddings", "early_embeddings", "interm_embeds") ->
+                    encOutputs.firstOrNull {
+                        val el = it.lowercase()
+                        el in setOf("interm_embeddings", "early_embeddings", "interm_embeds")
+                    }
+                else -> null
+            }
+            val fallbackSingle = alias ?: if (encOutputs.size == 1 && decEmbKeys.size == 1) encOutputs[0] else null
+            if (fallbackSingle == null) return null
+            result[decName] = fallbackSingle
+        }
+        return result
+    }
+
     private fun inspectCustomGraph(session: OrtSession): Pair<CustomOnnxSpec?, String?> {
         val inputMap = session.inputInfo
         val outputMap = session.outputInfo
@@ -497,8 +930,12 @@ class SmartSegmenter(
             inputTensors[name] = ti
         }
 
-        if (inputTensors.keys.any { it.equals("image_embeddings", ignoreCase = true) }) {
-            return null to "Standalone decoder ONNX (requires 'image_embeddings') is not supported in a single slot. Import a unified end-to-end ONNX model."
+        if (inputTensors.keys.any {
+                val l = it.lowercase()
+                l == "image_embeddings" || l == "image_embed" || l == "high_res_feats_0"
+            }
+        ) {
+            return null to "Standalone decoder ONNX detected. Import the full .zip containing both encoder + decoder ONNX files."
         }
 
         // Locate 4D RGB image input tensor
@@ -510,7 +947,7 @@ class SmartSegmenter(
                 !lower.contains("embed") &&
                 (s[1] == 3L || s[3] == 3L || (s[1] <= 0L && s[3] <= 0L) ||
                     lower.contains("image") || lower.contains("pixel") || lower == "x" || lower.contains("input"))
-        } ?: return null to "No 4D RGB image input tensor found. Import a unified image-to-mask or promptable SAM ONNX model."
+        } ?: return null to "No 4D RGB image input tensor found. Import a unified .onnx or a .zip encoder+decoder pair."
 
         val imageName = imageEntry.key
         val imageInfo = imageEntry.value
@@ -586,7 +1023,7 @@ class SmartSegmenter(
         }
 
         if (unrecognizedInputs.isNotEmpty()) {
-            return null to "Unsupported ONNX input tensor(s): ${unrecognizedInputs.joinToString(", ")}. Import a unified end-to-end ONNX model."
+            return null to "Unsupported ONNX input tensor(s): ${unrecognizedInputs.joinToString(", ")}."
         }
 
         // Locate mask output tensor and optional IoU score output tensor
@@ -623,7 +1060,7 @@ class SmartSegmenter(
         }
 
         if (maskOutName == null) {
-            return null to "No mask/matte output tensor found (file may be an encoder-only ONNX without decoder)."
+            return null to "Standalone encoder ONNX detected (no mask output tensor). Import the .zip containing both encoder + decoder ONNX files."
         }
 
         return CustomOnnxSpec(
@@ -903,7 +1340,8 @@ class SmartSegmenter(
         }
 
         val activeCustomPath = if (isImage) customPhotoModelPath else customVideoModelPath
-        val customModelSig = computeCustomModelSignature(activeCustomPath, isImage)
+        val activeDecoderPath = if (isImage) customPhotoDecoderPath else customVideoDecoderPath
+        val customModelSig = computeCustomModelSignature(activeCustomPath, activeDecoderPath, isImage)
 
         val hasExplicitPrompts = promptOpts.boxes.isNotEmpty() || promptOpts.points.isNotEmpty()
         val workBmp = createCoverBitmap(source, w, h)
@@ -994,21 +1432,34 @@ class SmartSegmenter(
                         return@withLock cachedCustom
                     }
 
-                    val customPair = ensureCustomSessionLocked(isImage)
-                    if (customPair != null) {
-                        val (session, spec) = customPair
+                    val customSlot = ensureCustomSessionLocked(isImage)
+                    if (customSlot != null) {
                         val customMask = runCatching {
-                            runCustomOnnxMaskLocked(
-                                session = session,
-                                spec = spec,
-                                workBmp = workBmp,
-                                finalPrompts = finalPrompts,
-                                trackedPins = trackedPins,
-                                outW = w,
-                                outH = h,
-                                tSec = tSec,
-                                isImage = isImage
-                            )
+                            when (customSlot) {
+                                is ActiveCustomSlot.Single -> runCustomOnnxMaskLocked(
+                                    session = customSlot.session,
+                                    spec = customSlot.spec,
+                                    workBmp = workBmp,
+                                    finalPrompts = finalPrompts,
+                                    trackedPins = trackedPins,
+                                    outW = w,
+                                    outH = h,
+                                    tSec = tSec,
+                                    isImage = isImage
+                                )
+                                is ActiveCustomSlot.Pair -> runCustomPairMaskLocked(
+                                    bundle = customSlot.bundle,
+                                    workBmp = workBmp,
+                                    frameHash = frameHash,
+                                    modelSig = customModelSig,
+                                    finalPrompts = finalPrompts,
+                                    trackedPins = trackedPins,
+                                    outW = w,
+                                    outH = h,
+                                    tSec = tSec,
+                                    isImage = isImage
+                                )
+                            }
                         }.getOrElse { err ->
                             onLog("Custom ${if (isImage) "Photo" else "Video"} inference failed (${err.message}); falling back to built-in EdgeSAM.")
                             initMutex.withLock {
@@ -1296,6 +1747,233 @@ class SmartSegmenter(
         }
     }
 
+    private fun runCustomPairMaskLocked(
+        bundle: CustomPairBundle,
+        workBmp: Bitmap,
+        frameHash: Int,
+        modelSig: Int,
+        finalPrompts: SamPromptOptions,
+        trackedPins: List<TrackedPinState>,
+        outW: Int,
+        outH: Int,
+        tSec: Float,
+        isImage: Boolean
+    ): MaskResult? {
+        val env = ortEnv ?: return null
+        val encSpec = bundle.encoderSpec
+        val decSpec = bundle.decoderSpec
+        val inW = encSpec.inputW
+        val inH = encSpec.inputH
+
+        val scale = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
+        val validW = (workBmp.width * scale).roundToInt().coerceIn(1, inW)
+        val validH = (workBmp.height * scale).roundToInt().coerceIn(1, inH)
+
+        // 1. Reuse cached encoder output bundle on same frame (e.g., instant Step 3 mask pin tweaks)
+        val cachedPair = lastCustomPairEmbedding?.takeIf {
+            it.frameHash == frameHash && it.modelSig == modelSig
+        }
+        val encOutputs: Map<String, Pair<FloatArray, LongArray>> = if (cachedPair != null) {
+            cachedPair.outputs
+        } else {
+            val prepBmp: Bitmap
+            val shouldRecyclePrep: Boolean
+            if (inW == 1024 && inH == 1024) {
+                val bmp = samScaled1024Bmp?.takeIf { !it.isRecycled }
+                    ?: Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888).also {
+                        samScaled1024Bmp = it
+                        samScaled1024Canvas = Canvas(it)
+                    }
+                val canvas = samScaled1024Canvas ?: Canvas(bmp).also { samScaled1024Canvas = it }
+                canvas.drawColor(Color.BLACK)
+                samSrcRect.set(0, 0, workBmp.width, workBmp.height)
+                samDstValidRect1024.set(0, 0, validW, validH)
+                canvas.drawBitmap(workBmp, samSrcRect, samDstValidRect1024, samScalePaint)
+                prepBmp = bmp
+                shouldRecyclePrep = false
+            } else {
+                val bmp = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.drawColor(Color.BLACK)
+                canvas.drawBitmap(workBmp, Rect(0, 0, workBmp.width, workBmp.height), Rect(0, 0, validW, validH), samScalePaint)
+                prepBmp = bmp
+                shouldRecyclePrep = true
+            }
+
+            val plane = inW * inH
+            val pixels = if (inW == 1024 && inH == 1024) {
+                samPixels1024 ?: IntArray(plane).also { samPixels1024 = it }
+            } else {
+                IntArray(plane)
+            }
+            prepBmp.getPixels(pixels, 0, inW, 0, 0, inW, inH)
+            if (shouldRecyclePrep && !prepBmp.isRecycled) prepBmp.recycle()
+
+            val imgTensor = createImageTensor(
+                env = env,
+                pixels = pixels,
+                inW = inW,
+                inH = inH,
+                validW = validW,
+                validH = validH,
+                isNchw = encSpec.isNchw,
+                type = encSpec.imageInputType
+            )
+            val collected = mutableMapOf<String, Pair<FloatArray, LongArray>>()
+            try {
+                bundle.encoderSession.run(mapOf(encSpec.imageInputName to imgTensor)).use { encRes ->
+                    for (entry in encRes) {
+                        val outName = entry.key
+                        val t = entry.value as? OnnxTensor ?: continue
+                        val arr = extractTensorAsFloatArray(t) ?: continue
+                        collected[outName] = arr to t.info.shape
+                    }
+                }
+            } finally {
+                runCatching { imgTensor.close() }
+            }
+            if (collected.isEmpty()) return null
+            lastCustomPairEmbedding = CachedCustomPairEmbedding(frameHash, modelSig, collected)
+            collected
+        }
+
+        // 2. Wire encoder embeddings + prompt coordinates into decoder
+        val decInputs = mutableMapOf<String, OnnxTensor>()
+        val createdTensors = mutableListOf<OnnxTensor>()
+        try {
+            for ((decName, ti) in decSpec.embeddingInputs) {
+                val encOutName = bundle.encoderToDecoderMap[decName] ?: continue
+                val (arr, shape) = encOutputs[encOutName] ?: return null
+                val tensor = createFloatLikeTensor(env, arr, shape, ti.type)
+                decInputs[decName] = tensor
+                createdTensors.add(tensor)
+            }
+
+            val coordsList = mutableListOf<Float>()
+            val labelsList = mutableListOf<Float>()
+            if (decSpec.boxesInputName == null) {
+                for (box in finalPrompts.boxes) {
+                    if (box.size >= 4) {
+                        coordsList.add(box[0].coerceIn(0f, 1f) * validW.toFloat())
+                        coordsList.add(box[1].coerceIn(0f, 1f) * validH.toFloat())
+                        labelsList.add(2.0f)
+                        coordsList.add((box[0] + box[2]).coerceIn(0f, 1f) * validW.toFloat())
+                        coordsList.add((box[1] + box[3]).coerceIn(0f, 1f) * validH.toFloat())
+                        labelsList.add(3.0f)
+                    }
+                }
+            }
+            for (pt in finalPrompts.points) {
+                coordsList.add(pt.x.coerceIn(0f, 1f) * validW.toFloat())
+                coordsList.add(pt.y.coerceIn(0f, 1f) * validH.toFloat())
+                labelsList.add(pt.label.toFloat())
+            }
+            if (decSpec.boxesInputName == null && finalPrompts.boxes.isEmpty() && finalPrompts.points.isNotEmpty()) {
+                coordsList.add(0f); coordsList.add(0f); labelsList.add(-1f)
+            }
+            if (labelsList.isEmpty()) {
+                coordsList.add(validW * 0.5f); coordsList.add(validH * 0.5f); labelsList.add(1f)
+            }
+
+            val numPts = labelsList.size.coerceAtLeast(1)
+            if (decSpec.coordsInputName != null && decSpec.coordsInputType != null) {
+                val t = createFloatLikeTensor(env, coordsList.toFloatArray(), longArrayOf(1, numPts.toLong(), 2), decSpec.coordsInputType)
+                decInputs[decSpec.coordsInputName] = t
+                createdTensors.add(t)
+            }
+            if (decSpec.labelsInputName != null && decSpec.labelsInputType != null) {
+                val t = createNumericTensor(env, labelsList.toFloatArray(), longArrayOf(1, numPts.toLong()), decSpec.labelsInputType)
+                decInputs[decSpec.labelsInputName] = t
+                createdTensors.add(t)
+            }
+            if (decSpec.boxesInputName != null && decSpec.boxesInputType != null) {
+                val boxVals = if (finalPrompts.boxes.isNotEmpty() && finalPrompts.boxes[0].size >= 4) {
+                    val b = finalPrompts.boxes[0]
+                    floatArrayOf(
+                        b[0].coerceIn(0f, 1f) * validW.toFloat(),
+                        b[1].coerceIn(0f, 1f) * validH.toFloat(),
+                        (b[0] + b[2]).coerceIn(0f, 1f) * validW.toFloat(),
+                        (b[1] + b[3]).coerceIn(0f, 1f) * validH.toFloat()
+                    )
+                } else {
+                    floatArrayOf(0f, 0f, validW.toFloat(), validH.toFloat())
+                }
+                val bShape = if (decSpec.boxesRank == 2) longArrayOf(1, 4) else longArrayOf(1, 1, 4)
+                val t = createFloatLikeTensor(env, boxVals, bShape, decSpec.boxesInputType)
+                decInputs[decSpec.boxesInputName] = t
+                createdTensors.add(t)
+            }
+
+            if (decSpec.maskInputName != null && decSpec.maskInputType != null) {
+                val mhIn = decSpec.maskInputH
+                val mwIn = decSpec.maskInputW
+                val canReusePrevVideoMask = !isImage &&
+                    trackedPins.isEmpty() &&
+                    prevVideoLowResMask != null &&
+                    prevVideoOutW == outW &&
+                    prevVideoOutH == outH &&
+                    prevVideoFrameTimeSec >= 0f &&
+                    tSec >= prevVideoFrameTimeSec &&
+                    (tSec - prevVideoFrameTimeSec) <= 0.35f
+
+                val maskArr = if (canReusePrevVideoMask) {
+                    val prev = prevVideoLowResMask!!
+                    if (prevVideoLowResW == mwIn && prevVideoLowResH == mhIn && prev.size == mwIn * mhIn) {
+                        prev
+                    } else {
+                        resizeMaskBilinear(prev, prevVideoLowResW, prevVideoLowResH, mwIn, mhIn)
+                    }
+                } else {
+                    FloatArray(mwIn * mhIn)
+                }
+
+                val mTensor = createFloatLikeTensor(env, maskArr, longArrayOf(1, 1, mhIn.toLong(), mwIn.toLong()), decSpec.maskInputType)
+                decInputs[decSpec.maskInputName] = mTensor
+                createdTensors.add(mTensor)
+
+                if (decSpec.hasMaskInputName != null && decSpec.hasMaskInputType != null) {
+                    val flagVal = if (canReusePrevVideoMask) 1f else 0f
+                    val flagShape = if (decSpec.hasMaskInputRank == 0) longArrayOf() else longArrayOf(1)
+                    val hTensor = createNumericTensor(env, floatArrayOf(flagVal), flagShape, decSpec.hasMaskInputType)
+                    decInputs[decSpec.hasMaskInputName] = hTensor
+                    createdTensors.add(hTensor)
+                }
+            } else if (decSpec.hasMaskInputName != null && decSpec.hasMaskInputType != null) {
+                val flagShape = if (decSpec.hasMaskInputRank == 0) longArrayOf() else longArrayOf(1)
+                val hTensor = createNumericTensor(env, floatArrayOf(0f), flagShape, decSpec.hasMaskInputType)
+                decInputs[decSpec.hasMaskInputName] = hTensor
+                createdTensors.add(hTensor)
+            }
+
+            if (decSpec.origSizeInputName != null && decSpec.origSizeInputType != null) {
+                val sizeShape = if (decSpec.origSizeRank == 2) longArrayOf(1, 2) else longArrayOf(2)
+                val sTensor = createNumericTensor(env, floatArrayOf(outH.toFloat(), outW.toFloat()), sizeShape, decSpec.origSizeInputType)
+                decInputs[decSpec.origSizeInputName] = sTensor
+                createdTensors.add(sTensor)
+            }
+
+            bundle.decoderSession.run(decInputs).use { decRes ->
+                return extractMaskFromOrtResults(
+                    results = decRes,
+                    maskOutputName = decSpec.maskOutputName,
+                    scoreOutputName = decSpec.scoreOutputName,
+                    finalPrompts = finalPrompts,
+                    validW = validW,
+                    validH = validH,
+                    inW = inW,
+                    inH = inH,
+                    outW = outW,
+                    outH = outH,
+                    useAspectPadding = true,
+                    persistVideoMask = (!isImage && decSpec.maskInputName != null),
+                    tSec = tSec
+                )
+            }
+        } finally {
+            createdTensors.forEach { runCatching { it.close() } }
+        }
+    }
+
     private fun runCustomOnnxMaskLocked(
         session: OrtSession,
         spec: CustomOnnxSpec,
@@ -1356,12 +2034,6 @@ class SmartSegmenter(
                 IntArray(plane)
             }
             prepBmp.getPixels(pixels, 0, inW, 0, 0, inW, inH)
-
-            val imgShape = if (spec.isNchw) {
-                longArrayOf(1, 3, inH.toLong(), inW.toLong())
-            } else {
-                longArrayOf(1, inH.toLong(), inW.toLong(), 3)
-            }
 
             val inputs = mutableMapOf<String, OnnxTensor>()
             val imgTensor = createImageTensor(
@@ -1505,125 +2177,155 @@ class SmartSegmenter(
             }
 
             session.run(inputs).use { results ->
-                val outRaw = results.get(spec.maskOutputName).orElse(null) as? OnnxTensor
-                    ?: (results[0] as? OnnxTensor)
-                    ?: return null
-
-                var scoresArr: FloatArray? = null
-                if (spec.scoreOutputName != null) {
-                    val scTensor = results.get(spec.scoreOutputName).orElse(null) as? OnnxTensor
-                    if (scTensor != null) {
-                        scoresArr = extractTensorAsFloatArray(scTensor)
-                    }
-                }
-
-                val outShape = outRaw.info.shape
-                val numMasks: Int
-                val mh: Int
-                val mw: Int
-                when (outShape.size) {
-                    4 -> {
-                        numMasks = outShape[1].toInt().coerceAtLeast(1)
-                        mh = outShape[2].toInt().coerceAtLeast(1)
-                        mw = outShape[3].toInt().coerceAtLeast(1)
-                    }
-                    3 -> {
-                        numMasks = outShape[0].toInt().coerceAtLeast(1)
-                        mh = outShape[1].toInt().coerceAtLeast(1)
-                        mw = outShape[2].toInt().coerceAtLeast(1)
-                    }
-                    2 -> {
-                        numMasks = 1
-                        mh = outShape[0].toInt().coerceAtLeast(1)
-                        mw = outShape[1].toInt().coerceAtLeast(1)
-                    }
-                    else -> return null
-                }
-
-                val rawFloats = extractTensorAsFloatArray(outRaw) ?: return null
-                val planeSize = mh * mw
-                if (rawFloats.size < planeSize) return null
-
-                val alreadyOutputSize = (mw == outW && mh == outH)
-                val mwValid = if (alreadyOutputSize || !useAspectPadding) {
-                    mw
-                } else {
-                    ((mw.toFloat() * validW) / inW.toFloat()).roundToInt().coerceIn(1, mw)
-                }
-                val mhValid = if (alreadyOutputSize || !useAspectPadding) {
-                    mh
-                } else {
-                    ((mh.toFloat() * validH) / inH.toFloat()).roundToInt().coerceIn(1, mh)
-                }
-
-                // Detect whether output values are logits (require sigmoid) or already [0..1] probabilities
-                var minVal = Float.MAX_VALUE
-                var maxVal = -Float.MAX_VALUE
-                val sampleCount = min(rawFloats.size, planeSize)
-                for (i in 0 until sampleCount) {
-                    val v = rawFloats[i]
-                    if (v < minVal) minVal = v
-                    if (v > maxVal) maxVal = v
-                }
-                val treatAsLogits = (minVal < -0.05f || maxVal > 1.05f)
-
-                val pickedIdx = if (numMasks > 1) {
-                    if (treatAsLogits) {
-                        selectBestWholeObjectMaskIdx(
-                            allLogits = rawFloats,
-                            numMasks = numMasks,
-                            mw = mw,
-                            mh = mh,
-                            mwValid = mwValid,
-                            mhValid = mhValid,
-                            scores = scoresArr,
-                            boxes = finalPrompts.boxes
-                        )
-                    } else {
-                        scoresArr?.indices?.maxByOrNull { scoresArr[it] }?.coerceIn(0, numMasks - 1) ?: 0
-                    }
-                } else {
-                    0
-                }
-
-                val croppedProb = FloatArray(mwValid * mhValid)
-                val offset = pickedIdx * planeSize
-                for (cy in 0 until mhValid) {
-                    val srcRow = offset + cy * mw
-                    val dstRow = cy * mwValid
-                    for (cx in 0 until mwValid) {
-                        val v = rawFloats.getOrElse(srcRow + cx) { -10f }
-                        croppedProb[dstRow + cx] = if (treatAsLogits) {
-                            (1.0f / (1.0f + exp(-v))).coerceIn(0f, 1f)
-                        } else {
-                            v.coerceIn(0f, 1f)
-                        }
-                    }
-                }
-
-                // Persist low-res logits for Slot 2 Video Tracking temporal continuity
-                if (!isImage && spec.maskInputName != null && treatAsLogits) {
-                    val lowResCopy = FloatArray(planeSize)
-                    System.arraycopy(rawFloats, offset, lowResCopy, 0, min(planeSize, rawFloats.size - offset))
-                    prevVideoLowResMask = lowResCopy
-                    prevVideoLowResW = mw
-                    prevVideoLowResH = mh
-                    prevVideoFrameTimeSec = tSec
-                    prevVideoOutW = outW
-                    prevVideoOutH = outH
-                }
-
-                val finalData = if (mwValid == outW && mhValid == outH) {
-                    croppedProb
-                } else {
-                    resizeMaskBilinear(croppedProb, mwValid, mhValid, outW, outH)
-                }
-                return MaskResult(outW, outH, finalData)
+                return extractMaskFromOrtResults(
+                    results = results,
+                    maskOutputName = spec.maskOutputName,
+                    scoreOutputName = spec.scoreOutputName,
+                    finalPrompts = finalPrompts,
+                    validW = validW,
+                    validH = validH,
+                    inW = inW,
+                    inH = inH,
+                    outW = outW,
+                    outH = outH,
+                    useAspectPadding = useAspectPadding,
+                    persistVideoMask = (!isImage && spec.maskInputName != null),
+                    tSec = tSec
+                )
             }
         } finally {
             createdTensors.forEach { runCatching { it.close() } }
             if (shouldRecyclePrep && !prepBmp.isRecycled) prepBmp.recycle()
         }
+    }
+
+    private fun extractMaskFromOrtResults(
+        results: OrtSession.Result,
+        maskOutputName: String,
+        scoreOutputName: String?,
+        finalPrompts: SamPromptOptions,
+        validW: Int,
+        validH: Int,
+        inW: Int,
+        inH: Int,
+        outW: Int,
+        outH: Int,
+        useAspectPadding: Boolean,
+        persistVideoMask: Boolean,
+        tSec: Float
+    ): MaskResult? {
+        val outRaw = results.get(maskOutputName).orElse(null) as? OnnxTensor
+            ?: (results[0] as? OnnxTensor)
+            ?: return null
+
+        var scoresArr: FloatArray? = null
+        if (scoreOutputName != null) {
+            val scTensor = results.get(scoreOutputName).orElse(null) as? OnnxTensor
+            if (scTensor != null) {
+                scoresArr = extractTensorAsFloatArray(scTensor)
+            }
+        }
+
+        val outShape = outRaw.info.shape
+        val numMasks: Int
+        val mh: Int
+        val mw: Int
+        when (outShape.size) {
+            4 -> {
+                numMasks = outShape[1].toInt().coerceAtLeast(1)
+                mh = outShape[2].toInt().coerceAtLeast(1)
+                mw = outShape[3].toInt().coerceAtLeast(1)
+            }
+            3 -> {
+                numMasks = outShape[0].toInt().coerceAtLeast(1)
+                mh = outShape[1].toInt().coerceAtLeast(1)
+                mw = outShape[2].toInt().coerceAtLeast(1)
+            }
+            2 -> {
+                numMasks = 1
+                mh = outShape[0].toInt().coerceAtLeast(1)
+                mw = outShape[1].toInt().coerceAtLeast(1)
+            }
+            else -> return null
+        }
+
+        val rawFloats = extractTensorAsFloatArray(outRaw) ?: return null
+        val planeSize = mh * mw
+        if (rawFloats.size < planeSize) return null
+
+        val alreadyOutputSize = (mw == outW && mh == outH)
+        val mwValid = if (alreadyOutputSize || !useAspectPadding) {
+            mw
+        } else {
+            ((mw.toFloat() * validW) / inW.toFloat()).roundToInt().coerceIn(1, mw)
+        }
+        val mhValid = if (alreadyOutputSize || !useAspectPadding) {
+            mh
+        } else {
+            ((mh.toFloat() * validH) / inH.toFloat()).roundToInt().coerceIn(1, mh)
+        }
+
+        var minVal = Float.MAX_VALUE
+        var maxVal = -Float.MAX_VALUE
+        val sampleCount = min(rawFloats.size, planeSize)
+        for (i in 0 until sampleCount) {
+            val v = rawFloats[i]
+            if (v < minVal) minVal = v
+            if (v > maxVal) maxVal = v
+        }
+        val treatAsLogits = (minVal < -0.05f || maxVal > 1.05f)
+
+        val pickedIdx = if (numMasks > 1) {
+            if (treatAsLogits) {
+                selectBestWholeObjectMaskIdx(
+                    allLogits = rawFloats,
+                    numMasks = numMasks,
+                    mw = mw,
+                    mh = mh,
+                    mwValid = mwValid,
+                    mhValid = mhValid,
+                    scores = scoresArr,
+                    boxes = finalPrompts.boxes
+                )
+            } else {
+                scoresArr?.indices?.maxByOrNull { scoresArr[it] }?.coerceIn(0, numMasks - 1) ?: 0
+            }
+        } else {
+            0
+        }
+
+        val croppedProb = FloatArray(mwValid * mhValid)
+        val offset = pickedIdx * planeSize
+        for (cy in 0 until mhValid) {
+            val srcRow = offset + cy * mw
+            val dstRow = cy * mwValid
+            for (cx in 0 until mwValid) {
+                val v = rawFloats.getOrElse(srcRow + cx) { -10f }
+                croppedProb[dstRow + cx] = if (treatAsLogits) {
+                    (1.0f / (1.0f + exp(-v))).coerceIn(0f, 1f)
+                } else {
+                    v.coerceIn(0f, 1f)
+                }
+            }
+        }
+
+        if (persistVideoMask && treatAsLogits) {
+            val lowResCopy = FloatArray(planeSize)
+            System.arraycopy(rawFloats, offset, lowResCopy, 0, min(planeSize, rawFloats.size - offset))
+            prevVideoLowResMask = lowResCopy
+            prevVideoLowResW = mw
+            prevVideoLowResH = mh
+            prevVideoFrameTimeSec = tSec
+            prevVideoOutW = outW
+            prevVideoOutH = outH
+        }
+
+        val finalData = if (mwValid == outW && mhValid == outH) {
+            croppedProb
+        } else {
+            resizeMaskBilinear(croppedProb, mwValid, mhValid, outW, outH)
+        }
+        return MaskResult(outW, outH, finalData)
     }
 
     private fun createImageTensor(
@@ -1833,7 +2535,7 @@ class SmartSegmenter(
         }
     }
 
-    private fun computeCustomModelSignature(path: String?, isImage: Boolean): Int {
+    private fun computeCustomModelSignature(path: String?, decoderPath: String?, isImage: Boolean): Int {
         if (path.isNullOrBlank()) return 0
         val file = File(path)
         if (!file.exists()) return 0
@@ -1841,6 +2543,13 @@ class SmartSegmenter(
         h = h * 31 + path.hashCode()
         h = h * 31 + file.length().hashCode()
         h = h * 31 + file.lastModified().hashCode()
+        if (!decoderPath.isNullOrBlank()) {
+            val decFile = File(decoderPath)
+            if (!decFile.exists()) return 0
+            h = h * 31 + decoderPath.hashCode()
+            h = h * 31 + decFile.length().hashCode()
+            h = h * 31 + decFile.lastModified().hashCode()
+        }
         return if (h == 0) 1 else h
     }
 
@@ -2225,6 +2934,7 @@ class SmartSegmenter(
     }
 
     fun clearCaches() {
+        lastCustomPairEmbedding = null
         resetTemporalVideoStateLocked()
         maskCache.clear()
     }
@@ -2236,7 +2946,11 @@ class SmartSegmenter(
         runCatching { samEncoderSession?.close() }
         runCatching { samDecoderSession?.close() }
         runCatching { customPhotoSession?.close() }
+        runCatching { customPhotoPairBundle?.encoderSession?.close() }
+        runCatching { customPhotoPairBundle?.decoderSession?.close() }
         runCatching { customVideoSession?.close() }
+        runCatching { customVideoPairBundle?.encoderSession?.close() }
+        runCatching { customVideoPairBundle?.decoderSession?.close() }
         runCatching {
             if (samScaled1024Bmp?.isRecycled == false) samScaled1024Bmp?.recycle()
         }
@@ -2247,8 +2961,11 @@ class SmartSegmenter(
         samDecoderSession = null
         customPhotoSession = null
         customPhotoSpec = null
+        customPhotoPairBundle = null
         customVideoSession = null
         customVideoSpec = null
+        customVideoPairBundle = null
+        lastCustomPairEmbedding = null
         resetTemporalVideoStateLocked()
         samScaled1024Bmp = null
         samScaled1024Canvas = null
@@ -2266,3 +2983,4 @@ class SmartSegmenter(
         const val MODEL_EDGE_SAM_DECODER = "edge_sam_3x_decoder.onnx"
     }
 }
+
