@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
+import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
 import com.vineyard.editoraPRO.app.data.model.GeminiModelInfo
 import com.vineyard.editoraPRO.app.data.model.ModelPricingRule
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
@@ -63,6 +64,34 @@ class PreferencesManager(context: Context) {
 
     fun setMaxCanvasEdge(edge: Int) {
         prefs.edit().putInt(KEY_MAX_CANVAS_EDGE, if (edge == 720) 720 else 1080).apply()
+    }
+
+    // ---- Custom Vision Models (Dual On-Demand Slots) ----
+
+    fun getCustomModelPath(type: CustomVisionModelType): String =
+        prefs.getString(customModelPathKey(type), "") ?: ""
+
+    fun getCustomModelName(type: CustomVisionModelType): String =
+        prefs.getString(customModelNameKey(type), "") ?: ""
+
+    fun getCustomPhotoModelPath(): String =
+        getCustomModelPath(CustomVisionModelType.PHOTO_DETAIL)
+
+    fun getCustomVideoModelPath(): String =
+        getCustomModelPath(CustomVisionModelType.VIDEO_TRACKING)
+
+    fun saveCustomModel(type: CustomVisionModelType, path: String, fileName: String) {
+        prefs.edit()
+            .putString(customModelPathKey(type), path)
+            .putString(customModelNameKey(type), fileName)
+            .apply()
+    }
+
+    fun clearCustomModel(type: CustomVisionModelType) {
+        prefs.edit()
+            .remove(customModelPathKey(type))
+            .remove(customModelNameKey(type))
+            .apply()
     }
 
     fun getApiKeys(mode: ProviderMode): List<ApiKeyEntry> {
@@ -138,6 +167,12 @@ class PreferencesManager(context: Context) {
         prefs.edit().putString(KEY_LAST_EDIT_USAGE, json.encodeToString(records)).apply()
     }
 
+    private fun customModelPathKey(type: CustomVisionModelType) =
+        if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_MODEL_PATH else KEY_CUSTOM_VIDEO_MODEL_PATH
+
+    private fun customModelNameKey(type: CustomVisionModelType) =
+        if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_MODEL_NAME else KEY_CUSTOM_VIDEO_MODEL_NAME
+
     private fun apiKeysKey(mode: ProviderMode) =
         if (mode == ProviderMode.AI_STUDIO) "avd_aistudio_api_keys_v1" else "avd_api_keys_v1"
 
@@ -162,5 +197,9 @@ class PreferencesManager(context: Context) {
         private const val KEY_LIFETIME_TOKENS = "avd_lifetime_tokens_v1"
         private const val KEY_LIFETIME_COST_BITS = "avd_lifetime_cost_bits_v1"
         private const val KEY_LAST_EDIT_USAGE = "avd_last_edit_usage_v1"
+        private const val KEY_CUSTOM_PHOTO_MODEL_PATH = "avd_custom_photo_model_path_v1"
+        private const val KEY_CUSTOM_PHOTO_MODEL_NAME = "avd_custom_photo_model_name_v1"
+        private const val KEY_CUSTOM_VIDEO_MODEL_PATH = "avd_custom_video_model_path_v1"
+        private const val KEY_CUSTOM_VIDEO_MODEL_NAME = "avd_custom_video_model_name_v1"
     }
 }
