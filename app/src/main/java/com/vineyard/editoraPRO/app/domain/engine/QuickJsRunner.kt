@@ -62,7 +62,8 @@ class QuickJsRunner(
 
     private data class ResolvedBitmap(
         val bitmap: Bitmap,
-        val isTemporary: Boolean
+        val isTemporary: Boolean,
+        val isImage: Boolean = false
     )
 
     private val jsExecutor = Executors.newSingleThreadExecutor { r ->
@@ -80,6 +81,7 @@ class QuickJsRunner(
     private val imageCache = ConcurrentHashMap<Int, Bitmap>()
     private val retrieverCache = ConcurrentHashMap<Int, MediaMetadataRetriever>()
     private val clipSeekTimes = ConcurrentHashMap<Int, Float>()
+    private val surfaceIsImage = ConcurrentHashMap<String, Boolean>()
     private val frameRingKeys = ArrayDeque<String>()
     private val frameRingLock = Any()
     private val rawSourceLock = Any()
@@ -198,7 +200,7 @@ class QuickJsRunner(
             function("onAsyncDone") { args ->
                 val id = (args.getOrNull(0) as? Number)?.toInt() ?: return@function null
                 val ok = (args.getOrNull(1) as? Boolean) ?: false
-                val err = args.getOrNull(2)?.toString().orEmpty()
+                val err = (args.getOrNull(2)?.toString()).orEmpty()
                 val deferred = pendingAsyncEvals.remove(id)
                 if (deferred != null) {
                     if (ok) deferred.complete(Unit)
@@ -402,6 +404,9 @@ class QuickJsRunner(
                 val dw = num(args, 8, -1f).let { if (it < 0f) srcBmp.width.toFloat() else it }
                 val dh = num(args, 9, -1f).let { if (it < 0f) srcBmp.height.toFloat() else it }
                 c2d.drawImage(dstH, resolvedSrc, sx, sy, sw, sh, dx, dy, dw, dh)
+                if (dstH != "__buf_main") {
+                    inferIsImageSource(resolvedSrc)?.let { surfaceIsImage[dstH] = it }
+                }
                 null
             }
             function("drawCover") { args ->
@@ -596,6 +601,7 @@ class QuickJsRunner(
             synchronized(frameRingLock) {
                 frameRingKeys.clear()
             }
+            surfaceIsImage.clear()
             c2d.clearAllUserBuffers()
             val q = ensureQuickJsReady()
             aiGeneratedAudioBuffer = null
@@ -910,6 +916,7 @@ class QuickJsRunner(
         imageCache.values.forEach { if (!it.isRecycled) it.recycle() }
         imageCache.clear()
         clipSeekTimes.clear()
+        surfaceIsImage.clear()
     }
 
     private fun parseFrameHandle(raw: String): Pair<Int, Float>? {
@@ -930,26 +937,45 @@ class QuickJsRunner(
         }
     }
 
+    private fun allClipsAreImages(): Boolean =
+        clipsList.isNotEmpty() && clipsList.all { it.isImage }
+
+    private fun inferIsImageSource(handleOrIdx: Any?): Boolean? {
+        if (handleOrIdx is Number) {
+            return clipsList.getOrNull(handleOrIdx.toInt())?.isImage
+        }
+        val raw = handleOrIdx?.toString().orEmpty()
+        if (raw.isBlank()) return null
+        parseFrameHandle(raw)?.let { (clipIdx, _) ->
+            return clipsList.getOrNull(clipIdx)?.isImage
+        }
+        parseClipIndex(raw)?.let { clipIdx ->
+            return clipsList.getOrNull(clipIdx)?.isImage
+        }
+        return surfaceIsImage[raw]
+    }
+
     private fun resolveSourceBitmapInternal(handleOrIdx: Any?): ResolvedBitmap? {
         val raw = when (handleOrIdx) {
             is Number -> "__clip_${handleOrIdx.toInt()}"
             else -> handleOrIdx?.toString().orEmpty()
         }
         c2d.getBitmap(raw)?.takeIf { !it.isRecycled }?.let {
-            return ResolvedBitmap(it, isTemporary = false)
+            val isImg = inferIsImageSource(handleOrIdx) ?: allClipsAreImages()
+            return ResolvedBitmap(it, isTemporary = false, isImage = isImg)
         }
         val framePair = parseFrameHandle(raw)
         if (framePair != null) {
             val (clipIdx, t) = framePair
             val bmp = extractClipBitmapSync(clipIdx, t)?.takeIf { !it.isRecycled } ?: return null
-            val isTemp = clipsList.getOrNull(clipIdx)?.isImage != true
-            return ResolvedBitmap(bmp, isTemporary = isTemp)
+            val isImg = clipsList.getOrNull(clipIdx)?.isImage == true
+            return ResolvedBitmap(bmp, isTemporary = !isImg, isImage = isImg)
         }
         val clipIdx = parseClipIndex(raw) ?: return null
         val t = clipSeekTimes[clipIdx] ?: 0f
         val bmp = extractClipBitmapSync(clipIdx, t)?.takeIf { !it.isRecycled } ?: return null
-        val isTemp = clipsList.getOrNull(clipIdx)?.isImage != true
-        return ResolvedBitmap(bmp, isTemporary = isTemp)
+        val isImg = clipsList.getOrNull(clipIdx)?.isImage == true
+        return ResolvedBitmap(bmp, isTemporary = !isImg, isImage = isImg)
     }
 
     private fun resolveSourceToHandleSync(raw: String): String? {
@@ -1093,6 +1119,9 @@ class QuickJsRunner(
             val srcBmp = resolved.bitmap
             if (srcBmp.isRecycled || width <= 0f || height <= 0f) return
             smartSegmenter.drawCover(dst.canvas, srcBmp, x, y, width, height, zoom)
+            if (ctxHandle != "__buf_main") {
+                surfaceIsImage[ctxHandle] = resolved.isImage
+            }
         } finally {
             if (resolved.isTemporary && !resolved.bitmap.isRecycled) {
                 resolved.bitmap.recycle()
@@ -1110,12 +1139,18 @@ class QuickJsRunner(
     ): String {
         val resolvedTextures = mutableMapOf<String, Bitmap?>()
         val tempBitmaps = mutableListOf<Bitmap>()
+        var anyTexResolved = false
+        var allTexAreImages = true
         try {
             for ((texKey, handleOrIdx) in texturesMap) {
                 val resolved = resolveSourceBitmapInternal(handleOrIdx)
                 resolvedTextures[texKey] = resolved?.bitmap
-                if (resolved != null && resolved.isTemporary) {
-                    tempBitmaps.add(resolved.bitmap)
+                if (resolved != null) {
+                    anyTexResolved = true
+                    if (!resolved.isImage) allTexAreImages = false
+                    if (resolved.isTemporary) {
+                        tempBitmaps.add(resolved.bitmap)
+                    }
                 }
             }
             val rendered = glShaderRunner.runShader(
@@ -1128,6 +1163,9 @@ class QuickJsRunner(
             )
             val handle = "__shader_$key"
             c2d.putBitmapAsSurface(handle, rendered)
+            if (anyTexResolved) {
+                surfaceIsImage[handle] = allTexAreImages
+            }
             return handle
         } finally {
             for (tmp in tempBitmaps) {
@@ -1141,7 +1179,10 @@ class QuickJsRunner(
         val clipIdx = parseClipIndex(raw)
         val resolved = if (clipIdx != null) {
             val bmp = extractClipBitmapSync(clipIdx, timestampSec)
-            bmp?.let { ResolvedBitmap(it, isTemporary = clipsList.getOrNull(clipIdx)?.isImage != true) }
+            bmp?.let {
+                val isImg = clipsList.getOrNull(clipIdx)?.isImage == true
+                ResolvedBitmap(it, isTemporary = !isImg, isImage = isImg)
+            }
         } else {
             resolveSourceBitmapInternal(raw)
         } ?: return emptyList()
@@ -1201,6 +1242,7 @@ class QuickJsRunner(
             val cutout = smartSegmenter.applyMaskToCutout(bmp, mask, feather, hardEdge, threshold)
             val handle = nextCutoutHandle("__seg_mp", safeW, safeH)
             c2d.putBitmapAsSurface(handle, cutout)
+            surfaceIsImage[handle] = resolved?.isImage ?: allClipsAreImages()
             handle
         } finally {
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
@@ -1218,6 +1260,7 @@ class QuickJsRunner(
         val resolved = resolveSourceBitmapInternal(clipIndexOrHandle)
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
+        val isImageSource = resolved?.isImage ?: inferIsImageSource(clipIndexOrHandle) ?: allClipsAreImages()
         return try {
             recordRawMaskSource(bmp, currentRenderTSec)
             smartSegmenter.getSamMask(
@@ -1226,7 +1269,8 @@ class QuickJsRunner(
                 outH = safeH,
                 promptOpts = promptOpts,
                 pins = activeMaskPins,
-                tSec = currentRenderTSec
+                tSec = currentRenderTSec,
+                isImage = isImageSource
             )
         } finally {
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
@@ -1247,6 +1291,7 @@ class QuickJsRunner(
         val resolved = resolveSourceBitmapInternal(clipIndexOrHandle)
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
+        val isImageSource = resolved?.isImage ?: inferIsImageSource(clipIndexOrHandle) ?: allClipsAreImages()
         return try {
             recordRawMaskSource(bmp, currentRenderTSec)
             val mask = smartSegmenter.getSamMask(
@@ -1255,11 +1300,13 @@ class QuickJsRunner(
                 outH = safeH,
                 promptOpts = promptOpts,
                 pins = activeMaskPins,
-                tSec = currentRenderTSec
+                tSec = currentRenderTSec,
+                isImage = isImageSource
             )
             val cutout = smartSegmenter.applyMaskToCutout(bmp, mask, feather, hardEdge, threshold)
             val handle = nextCutoutHandle("__seg_sam", safeW, safeH)
             c2d.putBitmapAsSurface(handle, cutout)
+            surfaceIsImage[handle] = isImageSource
             handle
         } finally {
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
@@ -1292,6 +1339,7 @@ class QuickJsRunner(
             )
             val handle = nextCutoutHandle("__chroma", safeW, safeH)
             c2d.putBitmapAsSurface(handle, cutout)
+            surfaceIsImage[handle] = resolved?.isImage ?: allClipsAreImages()
             handle
         } finally {
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
@@ -1344,6 +1392,7 @@ class QuickJsRunner(
             synchronized(frameRingLock) {
                 frameRingKeys.clear()
             }
+            surfaceIsImage.clear()
             c2d.clearAllUserBuffers()
             retrieverCache.values.forEach { runCatching { it.release() } }
             retrieverCache.clear()
