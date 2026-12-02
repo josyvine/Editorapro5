@@ -64,11 +64,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipInputStream
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -399,7 +401,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(maxCanvasEdge = safe) }
     }
 
-    // ---- Custom Vision Models (Dual On-Demand ONNX Slots) ----
+    // ---- Custom Vision Models (Dual On-Demand ONNX / ZIP Slots) ----
 
     fun importCustomModel(uri: Uri, type: CustomVisionModelType) {
         val cur = _uiState.value
@@ -417,94 +419,175 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     isImportingCustomModel = true,
-                    customModelStatusText = "Copying $slotLabel ONNX model..."
+                    customModelStatusText = "Reading $slotLabel file..."
                 )
             }
-            var tempFile: File? = null
+            val modelsRoot = File(app.filesDir, "custom_models")
+            val stagingDir = File(modelsRoot, "${customSlotDirName(type)}_staging")
             try {
-                val copyResult = withContext(Dispatchers.IO) {
+                val staged = withContext(Dispatchers.IO) {
+                    modelsRoot.mkdirs()
+                    if (stagingDir.exists()) stagingDir.deleteRecursively()
+                    stagingDir.mkdirs()
+
                     val displayName = queryDisplayFileName(uri)
-                    if (!displayName.lowercase(Locale.US).endsWith(".onnx")) {
-                        throw IllegalArgumentException("Please select a valid .onnx model file.")
+                    val lowerName = displayName.lowercase(Locale.US)
+                    val isZip = lowerName.endsWith(".zip")
+                    val isOnnx = lowerName.endsWith(".onnx")
+                    if (!isZip && !isOnnx) {
+                        throw IllegalArgumentException("Please select a valid .onnx or .zip model file.")
                     }
-                    val modelsDir = File(app.filesDir, "custom_models").apply { mkdirs() }
-                    val staged = File(modelsDir, "${customSlotFileName(type)}.tmp")
-                    tempFile = staged
 
-                    app.contentResolver.openInputStream(uri)?.use { input ->
-                        staged.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val bytesRead = input.read(buffer)
-                                if (bytesRead <= 0) break
-                                output.write(buffer, 0, bytesRead)
+                    val onnxFiles = mutableListOf<File>()
+                    if (isZip) {
+                        app.contentResolver.openInputStream(uri)?.use { rawStream ->
+                            ZipInputStream(BufferedInputStream(rawStream)).use { zis ->
+                                val buffer = ByteArray(64 * 1024)
+                                var entry = zis.nextEntry
+                                while (entry != null) {
+                                    ensureActive()
+                                    val entryName = entry.name
+                                    if (!entry.isDirectory &&
+                                        !entryName.startsWith("__MACOSX") &&
+                                        !entryName.contains("/._")
+                                    ) {
+                                        val baseName = File(entryName).name
+                                        val baseLower = baseName.lowercase(Locale.US)
+                                        if (baseName.isNotBlank() &&
+                                            !baseName.startsWith(".") &&
+                                            (baseLower.endsWith(".onnx") || baseLower.endsWith(".onnx_data") || baseLower.endsWith(".data"))
+                                        ) {
+                                            val outFile = File(stagingDir, baseName)
+                                            outFile.outputStream().use { output ->
+                                                while (true) {
+                                                    ensureActive()
+                                                    val read = zis.read(buffer)
+                                                    if (read <= 0) break
+                                                    output.write(buffer, 0, read)
+                                                }
+                                                output.flush()
+                                            }
+                                            if (baseLower.endsWith(".onnx") && outFile.length() > 1024L) {
+                                                onnxFiles.add(outFile)
+                                            }
+                                        }
+                                    }
+                                    zis.closeEntry()
+                                    entry = zis.nextEntry
+                                }
                             }
-                            output.flush()
-                        }
-                    } ?: throw IllegalStateException("Unable to read the selected ONNX file.")
+                        } ?: throw IllegalStateException("Unable to read the selected ZIP file.")
 
-                    if (!staged.exists() || staged.length() <= 1024L) {
-                        throw IllegalStateException("Selected ONNX file is empty or unreadable.")
+                        if (onnxFiles.isEmpty()) {
+                            throw IllegalStateException("ZIP archive contains no .onnx model files.")
+                        }
+                        if (onnxFiles.size > 2) {
+                            throw IllegalStateException(
+                                "ZIP contains ${onnxFiles.size} ONNX files; expected 1 unified .onnx or 1 encoder + 1 decoder pair."
+                            )
+                        }
+                    } else {
+                        val singleOut = File(stagingDir, customSlotFileName(type))
+                        app.contentResolver.openInputStream(uri)?.use { input ->
+                            singleOut.outputStream().use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    ensureActive()
+                                    val bytesRead = input.read(buffer)
+                                    if (bytesRead <= 0) break
+                                    output.write(buffer, 0, bytesRead)
+                                }
+                                output.flush()
+                            }
+                        } ?: throw IllegalStateException("Unable to read the selected ONNX file.")
+
+                        if (!singleOut.exists() || singleOut.length() <= 1024L) {
+                            throw IllegalStateException("Selected ONNX file is empty or unreadable.")
+                        }
+                        onnxFiles.add(singleOut)
                     }
-                    displayName to staged
+
+                    displayName to onnxFiles
                 }
 
-                val displayName = copyResult.first
-                val stagedFile = copyResult.second
+                val displayName = staged.first
+                val stagedOnnxFiles = staged.second
 
                 _uiState.update {
-                    it.copy(customModelStatusText = "Validating $slotLabel ONNX graph...")
+                    it.copy(
+                        customModelStatusText = if (stagedOnnxFiles.size == 2) {
+                            "Validating $slotLabel encoder + decoder ONNX pair..."
+                        } else {
+                            "Validating $slotLabel ONNX graph..."
+                        }
+                    )
                 }
 
-                val validation = services.smartSegmenter.validateCustomModel(stagedFile.absolutePath, type)
+                val validation = services.smartSegmenter.validateCustomModelPair(
+                    primaryPath = stagedOnnxFiles[0].absolutePath,
+                    secondaryPath = stagedOnnxFiles.getOrNull(1)?.absolutePath,
+                    type = type
+                )
                 if (!validation.isValid) {
                     throw IllegalStateException(validation.errorMsg ?: "ONNX graph validation failed.")
                 }
 
-                val finalFile = withContext(Dispatchers.IO) {
-                    val modelsDir = File(app.filesDir, "custom_models").apply { mkdirs() }
-                    val target = File(modelsDir, customSlotFileName(type))
-                    if (target.exists()) target.delete()
-                    if (!stagedFile.renameTo(target)) {
-                        stagedFile.copyTo(target, overwrite = true)
-                        stagedFile.delete()
+                // Unload active session cleanly before replacing files on disk
+                services.smartSegmenter.setCustomModelPath(type, null, null)
+                services.quickJsRunner.clearVisionCaches()
+
+                val promoted = withContext(Dispatchers.IO) {
+                    val finalDir = File(modelsRoot, customSlotDirName(type))
+                    val legacyFlat = File(modelsRoot, customSlotFileName(type))
+                    if (legacyFlat.exists() && legacyFlat.isFile) {
+                        runCatching { legacyFlat.delete() }
                     }
-                    tempFile = null
-                    target
+                    promoteDirectory(stagingDir, finalDir)
+
+                    val encName = File(validation.resolvedEncoderPath ?: stagedOnnxFiles[0].name).name
+                    val decName = validation.resolvedDecoderPath?.let { File(it).name }
+                    val finalEncoder = File(finalDir, encName)
+                    val finalDecoder = decName?.let { File(finalDir, it) }
+                    val totalBytes = finalDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                    Triple(finalEncoder, finalDecoder, totalBytes)
                 }
 
-                val sizeMb = finalFile.length() / (1024f * 1024f)
-                prefs.saveCustomModel(type, finalFile.absolutePath, displayName)
-                services.smartSegmenter.setCustomModelPath(type, finalFile.absolutePath)
+                val finalEncoder = promoted.first
+                val finalDecoder = promoted.second
+                val sizeMb = promoted.third / (1024f * 1024f)
+
+                prefs.saveCustomModel(type, finalEncoder.absolutePath, displayName, finalDecoder?.absolutePath)
+                services.smartSegmenter.setCustomModelPath(type, finalEncoder.absolutePath, finalDecoder?.absolutePath)
                 services.quickJsRunner.clearVisionCaches()
 
                 val info = CustomVisionModelInfo(
                     type = type,
                     fileName = displayName,
-                    filePath = finalFile.absolutePath,
+                    filePath = finalEncoder.absolutePath,
+                    decoderFilePath = finalDecoder?.absolutePath,
                     fileSizeMb = sizeMb,
                     isLoaded = false,
                     errorMsg = null
                 )
+                val partDesc = if (finalDecoder != null) "2-part pair" else "single ONNX"
                 _uiState.update { st ->
                     when (type) {
                         CustomVisionModelType.PHOTO_DETAIL -> st.copy(
                             customPhotoModelInfo = info,
                             isImportingCustomModel = false,
-                            customModelStatusText = "$slotLabel ready (${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
+                            customModelStatusText = "$slotLabel ready ($partDesc, ${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
                         )
                         CustomVisionModelType.VIDEO_TRACKING -> st.copy(
                             customVideoModelInfo = info,
                             isImportingCustomModel = false,
-                            customModelStatusText = "$slotLabel ready (${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
+                            customModelStatusText = "$slotLabel ready ($partDesc, ${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
                         )
                     }
                 }
-                appendLog("Imported $slotLabel model: $displayName (${"%.1f".format(sizeMb)} MB). ${validation.summary}")
+                appendLog("Imported $slotLabel ($partDesc): $displayName (${"%.1f".format(sizeMb)} MB). ${validation.summary}")
                 showToast("$slotLabel imported! Ready on demand.")
             } catch (ce: CancellationException) {
-                tempFile?.let { runCatching { if (it.exists()) it.delete() } }
+                runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
                 _uiState.update {
                     it.copy(
                         isImportingCustomModel = false,
@@ -513,8 +596,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 throw ce
             } catch (err: Throwable) {
-                tempFile?.let { runCatching { if (it.exists()) it.delete() } }
-                val errMsg = err.message ?: "Failed to import ONNX model."
+                runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
+                val errMsg = err.message ?: "Failed to import model."
                 _uiState.update { st ->
                     val existing = when (type) {
                         CustomVisionModelType.PHOTO_DETAIL -> st.customPhotoModelInfo
@@ -527,6 +610,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             type = type,
                             fileName = "",
                             filePath = "",
+                            decoderFilePath = null,
                             fileSizeMb = 0f,
                             isLoaded = false,
                             errorMsg = errMsg
@@ -561,22 +645,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         val slotLabel = customSlotLabel(type)
         viewModelScope.launch {
-            val prevPath = when (type) {
-                CustomVisionModelType.PHOTO_DETAIL -> _uiState.value.customPhotoModelInfo?.filePath
-                CustomVisionModelType.VIDEO_TRACKING -> _uiState.value.customVideoModelInfo?.filePath
-            }.orEmpty()
+            val existingInfo = when (type) {
+                CustomVisionModelType.PHOTO_DETAIL -> _uiState.value.customPhotoModelInfo
+                CustomVisionModelType.VIDEO_TRACKING -> _uiState.value.customVideoModelInfo
+            }
 
-            services.smartSegmenter.setCustomModelPath(type, null)
+            services.smartSegmenter.setCustomModelPath(type, null, null)
             services.quickJsRunner.clearVisionCaches()
 
             withContext(Dispatchers.IO) {
-                if (prevPath.isNotBlank()) {
-                    runCatching { File(prevPath).delete() }
-                }
-                val slotFile = File(File(app.filesDir, "custom_models"), customSlotFileName(type))
-                if (slotFile.exists()) {
-                    runCatching { slotFile.delete() }
-                }
+                val modelsRoot = File(app.filesDir, "custom_models")
+                val slotDir = File(modelsRoot, customSlotDirName(type))
+                if (slotDir.exists()) runCatching { slotDir.deleteRecursively() }
+                val legacyFlat = File(modelsRoot, customSlotFileName(type))
+                if (legacyFlat.exists()) runCatching { legacyFlat.delete() }
+                existingInfo?.filePath?.takeIf { it.isNotBlank() }?.let { runCatching { File(it).delete() } }
+                existingInfo?.decoderFilePath?.takeIf { it.isNotBlank() }?.let { runCatching { File(it).delete() } }
             }
             prefs.clearCustomModel(type)
 
@@ -601,7 +685,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val st = _uiState.value
         services.smartSegmenter.configureCustomModels(
             photoPath = st.customPhotoModelInfo?.filePath?.takeIf { it.isNotBlank() },
-            videoPath = st.customVideoModelInfo?.filePath?.takeIf { it.isNotBlank() }
+            videoPath = st.customVideoModelInfo?.filePath?.takeIf { it.isNotBlank() },
+            photoDecoderPath = st.customPhotoModelInfo?.decoderFilePath?.takeIf { it.isNotBlank() },
+            videoDecoderPath = st.customVideoModelInfo?.decoderFilePath?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -613,15 +699,44 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             prefs.clearCustomModel(type)
             return null
         }
+        val decPath = prefs.getCustomModelDecoderPath(type)
+        val decoderFile = if (decPath.isNotBlank()) {
+            val df = File(decPath)
+            if (!df.exists() || df.length() <= 1024L) {
+                prefs.clearCustomModel(type)
+                return null
+            }
+            df
+        } else {
+            null
+        }
         val savedName = prefs.getCustomModelName(type).ifBlank { file.name }
+        val slotDir = File(File(app.filesDir, "custom_models"), customSlotDirName(type))
+        val totalBytes = if (slotDir.exists() && slotDir.isDirectory) {
+            slotDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        } else {
+            file.length() + (decoderFile?.length() ?: 0L)
+        }
         return CustomVisionModelInfo(
             type = type,
             fileName = savedName,
             filePath = file.absolutePath,
-            fileSizeMb = file.length() / (1024f * 1024f),
+            decoderFilePath = decoderFile?.absolutePath,
+            fileSizeMb = totalBytes / (1024f * 1024f),
             isLoaded = false,
             errorMsg = null
         )
+    }
+
+    private fun promoteDirectory(stagingDir: File, finalDir: File) {
+        if (finalDir.exists()) {
+            finalDir.deleteRecursively()
+        }
+        if (!stagingDir.renameTo(finalDir)) {
+            finalDir.mkdirs()
+            stagingDir.copyRecursively(finalDir, overwrite = true)
+            stagingDir.deleteRecursively()
+        }
     }
 
     private fun queryDisplayFileName(uri: Uri): String {
@@ -634,6 +749,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         return queried?.takeIf { it.isNotBlank() }
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: "custom_model.onnx"
+    }
+
+    private fun customSlotDirName(type: CustomVisionModelType): String = when (type) {
+        CustomVisionModelType.PHOTO_DETAIL -> "photo_detail"
+        CustomVisionModelType.VIDEO_TRACKING -> "video_tracking"
     }
 
     private fun customSlotFileName(type: CustomVisionModelType): String = when (type) {
