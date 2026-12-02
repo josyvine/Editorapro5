@@ -15,6 +15,8 @@ data class CachedSamEmbedding(
  * - Stores masks internally as compact ByteArrays (4x smaller than FloatArrays) and embeddings as bfloat16
  *   ShortArrays (2x smaller than FloatArrays) to hold more keyframes safely on heap.
  * - Incorporates dynamic pinSignature so user mask touch-up pins invalidate only affected frames.
+ * - Incorporates modelSignature so built-in EdgeSAM, Custom Photo Detail, and Custom Video Tracking masks
+ *   never collide even on identical frames or during fallback.
  */
 class MaskCacheManager(
     private val maxEmbeddings: Int = 16,
@@ -27,7 +29,8 @@ class MaskCacheManager(
         val width: Int,
         val height: Int,
         val promptSignature: Int,
-        val pinSignature: Int = 0
+        val pinSignature: Int = 0,
+        val modelSignature: Int = 0
     )
 
     private data class CompactMask(
@@ -77,14 +80,14 @@ class MaskCacheManager(
     }
 
     fun getMediaPipeMask(frameHash: Int, width: Int, height: Int, pinSignature: Int = 0): MaskResult? {
-        val key = MaskKey(frameHash, width, height, 0, pinSignature)
+        val key = MaskKey(frameHash, width, height, 0, pinSignature, 0)
         val compact = synchronized(lock) { mediaPipeMaskCache[key] } ?: return null
         return expandMask(compact)
     }
 
     fun putMediaPipeMask(frameHash: Int, mask: MaskResult, pinSignature: Int = 0) {
         val compact = compressMask(mask) ?: return
-        val key = MaskKey(frameHash, mask.width, mask.height, 0, pinSignature)
+        val key = MaskKey(frameHash, mask.width, mask.height, 0, pinSignature, 0)
         synchronized(lock) {
             mediaPipeMaskCache[key] = compact
         }
@@ -118,9 +121,10 @@ class MaskCacheManager(
         width: Int,
         height: Int,
         promptSignature: Int,
-        pinSignature: Int = 0
+        pinSignature: Int = 0,
+        modelSignature: Int = 0
     ): MaskResult? {
-        val key = MaskKey(frameHash, width, height, promptSignature, pinSignature)
+        val key = MaskKey(frameHash, width, height, promptSignature, pinSignature, modelSignature)
         val compact = synchronized(lock) { samMaskCache[key] } ?: return null
         return expandMask(compact)
     }
@@ -129,10 +133,11 @@ class MaskCacheManager(
         frameHash: Int,
         promptSignature: Int,
         mask: MaskResult,
-        pinSignature: Int = 0
+        pinSignature: Int = 0,
+        modelSignature: Int = 0
     ) {
         val compact = compressMask(mask) ?: return
-        val key = MaskKey(frameHash, mask.width, mask.height, promptSignature, pinSignature)
+        val key = MaskKey(frameHash, mask.width, mask.height, promptSignature, pinSignature, modelSignature)
         synchronized(lock) {
             samMaskCache[key] = compact
         }
@@ -146,6 +151,17 @@ class MaskCacheManager(
         synchronized(lock) {
             samMaskCache.clear()
             mediaPipeMaskCache.clear()
+        }
+    }
+
+    /**
+     * Clears only SAM masks and embeddings when custom models are imported, removed, or swapped,
+     * keeping EfficientDet box detections and MediaPipe masks intact.
+     */
+    fun clearSamCaches() {
+        synchronized(lock) {
+            embeddingCache.clear()
+            samMaskCache.clear()
         }
     }
 
