@@ -1,5 +1,8 @@
 package com.vineyard.editoraPRO.app.ui.screens.settings
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +33,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -53,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
 import com.vineyard.editoraPRO.app.data.model.AppState
+import com.vineyard.editoraPRO.app.data.model.CustomVisionModelInfo
+import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
@@ -95,6 +102,8 @@ fun SettingsScreen(
     onResetPricingOverride: (String) -> Unit = {},
     onClearEditUsage: () -> Unit = {},
     onResetLifetimeUsage: () -> Unit = {},
+    onImportCustomModel: (Uri, CustomVisionModelType) -> Unit = { _, _ -> },
+    onRemoveCustomModel: (CustomVisionModelType) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var apiKeyInput by remember { mutableStateOf("") }
@@ -108,6 +117,21 @@ fun SettingsScreen(
         }
     }
     val currentPage = state.settingsSubPage.coerceIn(1, 3)
+
+    val photoModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onImportCustomModel(uri, CustomVisionModelType.PHOTO_DETAIL)
+        }
+    }
+    val videoModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onImportCustomModel(uri, CustomVisionModelType.VIDEO_TRACKING)
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -223,7 +247,7 @@ fun SettingsScreen(
             }
 
             2 -> {
-                // Page 2: Live Server Models (+ Thinking Level) + Render Preferences
+                // Page 2: Live Server Models (+ Thinking Level) + Render Preferences + Custom Vision Models
                 EditoraCard {
                     CardStepHeader(
                         stepNumber = null,
@@ -440,6 +464,17 @@ fun SettingsScreen(
                     }
                 }
 
+                CustomVisionModelsSection(
+                    photoInfo = state.customPhotoModelInfo,
+                    videoInfo = state.customVideoModelInfo,
+                    isImporting = state.isImportingCustomModel,
+                    statusText = state.customModelStatusText,
+                    onPickPhotoModel = { photoModelPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                    onRemovePhotoModel = { onRemoveCustomModel(CustomVisionModelType.PHOTO_DETAIL) },
+                    onPickVideoModel = { videoModelPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                    onRemoveVideoModel = { onRemoveCustomModel(CustomVisionModelType.VIDEO_TRACKING) }
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -472,6 +507,220 @@ fun SettingsScreen(
                     onResetLifetimeUsage = onResetLifetimeUsage,
                     onPrevious = { onSelectSettingsPage(2) }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomVisionModelsSection(
+    photoInfo: CustomVisionModelInfo?,
+    videoInfo: CustomVisionModelInfo?,
+    isImporting: Boolean,
+    statusText: String,
+    onPickPhotoModel: () -> Unit,
+    onRemovePhotoModel: () -> Unit,
+    onPickVideoModel: () -> Unit,
+    onRemoveVideoModel: () -> Unit
+) {
+    val activeSlots = listOf(photoInfo, videoInfo).count { it != null && it.filePath.isNotBlank() }
+
+    EditoraCard(modifier = Modifier.testTag("custom_vision_models_card")) {
+        CardStepHeader(
+            stepNumber = null,
+            title = "Custom Vision Models",
+            pillText = if (activeSlots == 0) "Built-in EdgeSAM" else "$activeSlots/2 custom",
+            pillTone = if (activeSlots > 0) PillTone.READY else PillTone.NEUTRAL,
+            pillTag = "custom_vision_badge"
+        )
+        Text(
+            text = "Import optional ONNX models from storage into app sandbox without bloating the APK. Only one slot memory-maps on demand (0 MB RAM when dormant), with automatic EdgeSAM → MediaPipe fallback.",
+            color = EditoraTextMuted,
+            fontSize = 12.sp,
+            lineHeight = 16.sp
+        )
+
+        if (isImporting) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = EditoraAccentCyan,
+                trackColor = EditoraSurface2
+            )
+        }
+
+        if (statusText.isNotBlank()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = EditoraTerminalBg,
+                border = BorderStroke(1.dp, EditoraBorder)
+            ) {
+                Text(
+                    text = statusText,
+                    style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                    color = EditoraAccentCyan,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        CustomModelSlotCard(
+            title = "Slot 1 • Photo Detail Cutout",
+            subtitle = "Light HQ-SAM / HQ-SAM (.onnx) — fine hair flyaways, jewelry, lace & fabric folds on still photos.",
+            info = photoInfo,
+            isImporting = isImporting,
+            importButtonTag = "custom_photo_import_btn",
+            removeButtonTag = "custom_photo_remove_btn",
+            onImport = onPickPhotoModel,
+            onRemove = onRemovePhotoModel
+        )
+
+        CustomModelSlotCard(
+            title = "Slot 2 • Video Motion Tracking",
+            subtitle = "SAM 2.1 Tiny INT8 (.onnx) — temporal memory attention to prevent subject drift & boundary jitter on videos.",
+            info = videoInfo,
+            isImporting = isImporting,
+            importButtonTag = "custom_video_import_btn",
+            removeButtonTag = "custom_video_remove_btn",
+            onImport = onPickVideoModel,
+            onRemove = onRemoveVideoModel
+        )
+    }
+}
+
+@Composable
+private fun CustomModelSlotCard(
+    title: String,
+    subtitle: String,
+    info: CustomVisionModelInfo?,
+    isImporting: Boolean,
+    importButtonTag: String,
+    removeButtonTag: String,
+    onImport: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val hasModel = info != null && info.filePath.isNotBlank()
+    val hasError = !info?.errorMsg.isNullOrBlank()
+    val pillText = when {
+        hasError && !hasModel -> "Invalid"
+        hasModel && info?.isLoaded == true -> "Active in RAM"
+        hasModel -> "Ready • 0 MB Idle"
+        else -> "Default EdgeSAM"
+    }
+    val pillTone = when {
+        hasError && !hasModel -> PillTone.WARN
+        hasModel -> PillTone.READY
+        else -> PillTone.NEUTRAL
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = EditoraSurface2,
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                hasError -> EditoraDangerText.copy(alpha = 0.45f)
+                hasModel -> EditoraAccentCyan.copy(alpha = 0.42f)
+                else -> EditoraBorder
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    color = EditoraTextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                StatusPill(text = pillText, tone = pillTone)
+            }
+
+            Text(
+                text = subtitle,
+                color = EditoraTextMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
+
+            if (hasModel && info != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = EditoraTerminalBg,
+                    border = BorderStroke(1.dp, EditoraBorder)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = info.fileName,
+                            style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                            color = EditoraTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "${"%.1f".format(info.fileSizeMb)} MB",
+                            style = EditoraMonoStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
+                            color = EditoraSuccessGreen
+                        )
+                    }
+                }
+            }
+
+            if (hasError && info?.errorMsg != null) {
+                Text(
+                    text = info.errorMsg,
+                    color = EditoraDangerText,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                EditoraButton(
+                    text = if (hasModel) "Replace .onnx" else "Import .onnx",
+                    onClick = onImport,
+                    enabled = !isImporting,
+                    tone = EditoraButtonTone.PRIMARY,
+                    testTag = importButtonTag,
+                    modifier = Modifier.weight(1f)
+                )
+                if (info != null) {
+                    EditoraButton(
+                        text = "Remove",
+                        onClick = onRemove,
+                        enabled = !isImporting,
+                        tone = EditoraButtonTone.DANGER,
+                        testTag = removeButtonTag,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }
