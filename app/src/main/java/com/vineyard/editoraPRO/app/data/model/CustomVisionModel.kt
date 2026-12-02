@@ -9,6 +9,7 @@ data class CustomVisionModelInfo(
     val type: CustomVisionModelType,
     val fileName: String,
     val filePath: String,
+    val decoderFilePath: String? = null,
     val fileSizeMb: Float,
     val isLoaded: Boolean = false,
     val errorMsg: String? = null
