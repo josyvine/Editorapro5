@@ -1,0 +1,176 @@
+package com.vineyard.editoraPRO.app.domain.engine
+
+import com.vineyard.editoraPRO.app.data.model.ClipAsset
+import com.vineyard.editoraPRO.app.data.model.ClipTrackingReport
+import com.vineyard.editoraPRO.app.data.model.Stage2PlanResult
+import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
+import com.vineyard.editoraPRO.app.data.remote.GeminiClient
+import com.vineyard.editoraPRO.app.data.remote.GeminiPrompts
+import com.vineyard.editoraPRO.app.ui.StagePromptFactory
+import kotlin.math.max
+
+data class ParsedExternalScript(
+    val plan: Stage2PlanResult,
+    val code: String
+)
+
+/**
+ * Generates self-contained app SDK prompt packs for external Google AI Studio Web sessions
+ * and parses imported edit scripts cleanly offline (zero API calls).
+ */
+object ExternalStudioScriptHelper {
+
+    fun buildAiStudioWebPack(
+        userPrompt: String,
+        clips: List<ClipAsset>,
+        refLoadedInApp: Boolean,
+        refName: String,
+        refDurationSec: Float,
+        refWidth: Int,
+        refHeight: Int,
+        refBeats: List<Double>,
+        refSceneCuts: List<Double>,
+        customAudioName: String,
+        customAudioDurationSec: Float,
+        customAudioBeats: List<Double>,
+        refTracking: ClipTrackingReport? = null,
+        userClipTracking: List<ClipTrackingReport> = emptyList()
+    ): String {
+        val clipManifest = if (clips.isEmpty()) {
+            listOf(
+                "NOTE: 0 user media clips pre-loaded in app yet.",
+                "- If the user attaches files directly in Google AI Studio Web, map them strictly as `clips[0]`..`clips[N-1]` in the order attached.",
+                "- DYNAMIC CLIPS-SAFE GUARD: Always write defensive code inside `init(clips)` and `renderFrame(..., clips)`:",
+                "  `const mainClip = (Array.isArray(clips) && clips.length > 0) ? (clips.find(c => !c.isImage) || clips[0]) : null;`",
+                "  If `clips.length === 0` or a clip frame returns null, fall back gracefully to procedural Canvas2D/Shader visuals rather than crashing on `undefined.width`!"
+            ).joinToString("\n")
+        } else {
+            clips.mapIndexed { idx, c ->
+                val kind = if (c.isImage) "IMAGE" else "VIDEO"
+                val dur = if (c.isImage) "still" else "${"%.2f".format(c.durationSec)}s"
+                val audioNote = if (c.hasAudio) "hasAudio=true (${"%.2f".format(c.audioDurationSec)}s)" else "hasAudio=false"
+                "  clipIndex=$idx | name=\"${c.name}\" | type=$kind | size=${c.width}x${c.height} | dur=$dur | $audioNote"
+            }.joinToString("\n")
+        }
+
+        val clipSummariesJson = StagePromptFactory.buildClipSummariesJson(clips)
+
+        val refBlock = if (refLoadedInApp) {
+            listOfNotNull(
+                "REFERENCE VIDEO TELEMETRY (loaded in app for audio/timing reference: \"$refName\", ${refWidth}x${refHeight}, ${"%.2f".format(refDurationSec)}s):",
+                if (refSceneCuts.isNotEmpty()) "  Detected visual cuts (sec): $refSceneCuts" else null,
+                if (refBeats.isNotEmpty()) "  Detected audio beats (sec): $refBeats" else null,
+                "  Note: In the app, Step 1 Reference Audio will automatically be supplied during preview/export if Include Audio Track is ON."
+            ).joinToString("\n")
+        } else {
+            listOf(
+                "REFERENCE VIDEO NOTE:",
+                "- If I attached a Reference Video here in Google AI Studio Web, analyze it A-to-Z (exact duration, aspect ratio, every visual cut, beat timing, transitions, blur direction, shaders, color grading, overlays, and whether foreground cutouts are needed).",
+                "- If NO Reference Video is attached, build the edit purely from my User Media and User Prompt."
+            ).joinToString("\n")
+        }
+
+        val audioBlock = if (customAudioDurationSec > 0.05f) {
+            "CUSTOM AUDIO ATTACHED IN APP: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s), beats(sec)=$customAudioBeats"
+        } else {
+            listOf(
+                "AUDIO RESOLUTION & SYNC HIERARCHY (HOW THE APP HANDLES AUDIO):",
+                "1. If Custom Audio is attached or a Reference Video is loaded in Step 1, the app supplies that audio track automatically.",
+                "2. If `clips[idx].hasAudio === true` on a user video AND the user prompt explicitly requests that clip's audio, call `const ab = runtime.extractAudio(clips[idx]); if (ab) runtime.setAudioBuffer(ab);` inside `init(clips)`.",
+                "3. If NO user audio is used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a lightweight beat track via `OfflineAudioContext` (sine/triangle/sawtooth oscillators + gain ramps) and pass it to `runtime.setAudioBuffer(...)`."
+            ).joinToString("\n")
+        }
+
+        val hasTracking = refTracking != null || userClipTracking.isNotEmpty()
+        val trackingLines = if (hasTracking) {
+            val bundleText = TrackingExportFormatter.formatTrackingBundle(refTracking, userClipTracking)
+            listOf(
+                "",
+                "PRE-VERIFIED ON-DEVICE OBJECT & MOTION TRACKING DATA (ZERO-CLICK TELEMETRY):",
+                "- Coordinates `(cx, cy, x, y, w, h)` are normalized `[0..1]` in screen top-left origin (`y=0` top, `y=1` bottom), aligned to each clip's `targetAspect`; `shotId` marks hard scene cuts (`gridCell` shows spatial grid cell e.g. `B2`).",
+                "- CRITICAL TRACKING RULES WHEN THIS DATA IS PRESENT:",
+                "  1) Embed the verified `shots` and `tracks` keyframe array directly as a constant in your JS code — DO NOT waste startup time scanning dozens of frames with `runtime.detectBoxes(...)` in `init(clips)`!",
+                "  2) Interpolate `(cx, cy, x, y, w, h)` ONLY between adjacent keyframes sharing the SAME `shotId` — snap immediately on `shotId` changes so effects/portals never lag behind or smear across cuts!",
+                "  3) Before passing tracking boxes to `runtime.segmentSam` / `runtime.getSamMask`, verify that the report's `targetAspect` matches the output canvas aspect AND skip `hold`/collapsed outlier boxes (`w * h < 0.04` when other keyframes are large). Otherwise pass `{}` so the native segmenter runs full multi-point auto-prompting cleanly. Quantize SAM frame timestamps (~1 Hz / per shot) and let the host's native `MaskCacheManager` cache masks (do NOT bypass it with a permanent JS canvas cache, so interactive `Fix Mask` pins apply immediately!).",
+                "  4) In GLSL shaders (`v_uv.y = 1` top, `0` bottom), convert screen `cy` using `glY = 1.0 - cy`.",
+                bundleText
+            )
+        } else {
+            emptyList()
+        }
+
+        return (listOf(
+            "You are an expert AI Video Editor, WebGL2/OpenGL ES 3.0 Shader Engineer & Real-Time Canvas2D Director generating a runnable script for my Android app (EditoraPRO / QuickJS Engine).",
+            "",
+            "USER PROMPT / EDIT INSTRUCTIONS (HIGHEST PRIORITY):",
+            "\"${userPrompt.ifBlank { "Analyze the reference video A-to-Z (cuts, beats, transitions, effects, grading, cutouts) and recreate it 1:1 using my aligned user media, or create a dynamic rhythm edit if no reference is attached." }}\"",
+            "",
+            "ALIGNED USER MEDIA ORDER (${clips.size} item(s), clipIndex 0..${max(0, clips.size - 1)} — preserve exact filename & beginning-to-end alignment):",
+            clipManifest,
+            "JSON clipSummaries: $clipSummariesJson",
+            "",
+            refBlock,
+            "",
+            audioBlock
+        ) + trackingLines + listOf(
+            "",
+            GeminiPrompts.RUNTIME_DOC_STRING,
+            "",
+            GeminiPrompts.ENGINE_SELECTION_RULES,
+            "",
+            "CRITICAL ENGINEERING & QUALITY RULES (NOTHING HARDCODED):",
+            "1. MATCH FILE ALIGNMENT BY NAME & INDEX: Map `clips[0]`..`clips[N-1]` strictly according to the ALIGNED USER MEDIA ORDER above (beginning -> middle -> end).",
+            "2. NO STRETCHED/SQUASHED PANELS: Always draw images/videos using `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` — NEVER raw stretched `ctx.drawImage(...)`!",
+            "3. DYNAMIC SEGMENTATION CHOICE: Decide dynamically between `runtime.segmentMediaPipe` vs `runtime.segmentSam` (pass `{}` for zero-click auto-prompt, or `runtime.detectBoxes` + `runtime.segmentSam` for multi-subject scenes) per the Engine Selection Rules & User Prompt above — never hardcode!",
+            "4. SHADERS & COMPOSITING ISOLATION: Use `await runtime.runShader(...)` for FBM procedural skies/smoke, motion blur, bloom, flashes, and grading. Always perform `source-in`/`destination-in` tinting on an isolated `runtime.getCanvas(...)`, never directly on main `ctx`.",
+            "5. RESOLUTION-INDEPENDENT SCALING & TIMING: Compute every size, coordinate, lineWidth, and font proportionally from `(width, height)`. Parameter `t` is in seconds (`0..duration`); never multiply `t * duration`.",
+            "6. APP TECHNICAL VALIDATION COMPLIANCE: The app automatically validates 8-14 test frames across `0..duration`. Your rendered frames must contain real visible, non-black, non-uniform content (`nonBlackPct >= 1% && flatPct < 96%`). Always draw background visuals on `ctx` first!",
+            "7. SELF-CONTAINED SCRIPT: Include any helper functions directly in the script so it runs standalone in QuickJS without external imports.",
+            "",
+            "EXACT OUTPUT FORMAT (DO NOT SKIP MARKERS):",
+            "Output ONLY the two sections below so the app can import your script directly:",
+            "===JSON_RESULT===",
+            "{",
+            "  \"aspectWidth\": number,",
+            "  \"aspectHeight\": number,",
+            "  \"totalDurationSec\": number,",
+            "  \"editPlan\": [ { \"segmentIndex\": number, \"clipIndex\": number, \"inSec\": number, \"outSec\": number, \"role\": \"string\" } ]",
+            "}",
+            "===CODE_RESULT===",
+            "// Pure executable JavaScript defining async function init(clips) and async function renderFrame(ctx, width, height, t, duration, clips)"
+        )).joinToString("\n")
+    }
+
+    fun parseExternalScript(rawText: String, geminiClient: GeminiClient): ParsedExternalScript {
+        val trimmed = rawText.trim()
+        require(trimmed.isNotBlank()) { "Imported script is empty." }
+
+        val parsed = geminiClient.parseJsonAndCodeResult(trimmed, "renderPipelineCode")
+        val plan = geminiClient.decodeJson(parsed.rawJson, Stage2PlanResult())
+
+        val extractedCode = parsed.code.ifBlank {
+            extractRawJavaScriptFallback(trimmed)
+        }
+        require(extractedCode.isNotBlank()) {
+            "No runnable JavaScript found. Make sure your script includes async function renderFrame(ctx, width, height, t, duration, clips)."
+        }
+
+        return ParsedExternalScript(plan = plan, code = extractedCode)
+    }
+
+    private fun extractRawJavaScriptFallback(raw: String): String {
+        val fenceRegex = Regex("```(?:javascript|js)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+        val fencedBlocks = fenceRegex.findAll(raw).map { it.groupValues[1].trim() }.toList()
+        val bestFence = fencedBlocks.firstOrNull {
+            it.contains("renderFrame") || it.contains("renderScene")
+        } ?: fencedBlocks.lastOrNull()
+
+        if (!bestFence.isNullOrBlank()) return bestFence
+
+        return if (raw.contains("renderFrame") || raw.contains("renderScene")) {
+            raw
+        } else {
+            ""
+        }
+    }
+}
