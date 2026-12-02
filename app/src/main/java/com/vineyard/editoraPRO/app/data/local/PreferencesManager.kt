@@ -71,6 +71,9 @@ class PreferencesManager(context: Context) {
     fun getCustomModelPath(type: CustomVisionModelType): String =
         prefs.getString(customModelPathKey(type), "") ?: ""
 
+    fun getCustomModelDecoderPath(type: CustomVisionModelType): String =
+        prefs.getString(customModelDecoderPathKey(type), "") ?: ""
+
     fun getCustomModelName(type: CustomVisionModelType): String =
         prefs.getString(customModelNameKey(type), "") ?: ""
 
@@ -80,16 +83,27 @@ class PreferencesManager(context: Context) {
     fun getCustomVideoModelPath(): String =
         getCustomModelPath(CustomVisionModelType.VIDEO_TRACKING)
 
-    fun saveCustomModel(type: CustomVisionModelType, path: String, fileName: String) {
-        prefs.edit()
+    fun saveCustomModel(
+        type: CustomVisionModelType,
+        path: String,
+        fileName: String,
+        decoderPath: String? = null
+    ) {
+        val editor = prefs.edit()
             .putString(customModelPathKey(type), path)
             .putString(customModelNameKey(type), fileName)
-            .apply()
+        if (decoderPath.isNullOrBlank()) {
+            editor.remove(customModelDecoderPathKey(type))
+        } else {
+            editor.putString(customModelDecoderPathKey(type), decoderPath)
+        }
+        editor.apply()
     }
 
     fun clearCustomModel(type: CustomVisionModelType) {
         prefs.edit()
             .remove(customModelPathKey(type))
+            .remove(customModelDecoderPathKey(type))
             .remove(customModelNameKey(type))
             .apply()
     }
@@ -170,6 +184,9 @@ class PreferencesManager(context: Context) {
     private fun customModelPathKey(type: CustomVisionModelType) =
         if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_MODEL_PATH else KEY_CUSTOM_VIDEO_MODEL_PATH
 
+    private fun customModelDecoderPathKey(type: CustomVisionModelType) =
+        if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_MODEL_DECODER_PATH else KEY_CUSTOM_VIDEO_MODEL_DECODER_PATH
+
     private fun customModelNameKey(type: CustomVisionModelType) =
         if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_MODEL_NAME else KEY_CUSTOM_VIDEO_MODEL_NAME
 
@@ -198,8 +215,10 @@ class PreferencesManager(context: Context) {
         private const val KEY_LIFETIME_COST_BITS = "avd_lifetime_cost_bits_v1"
         private const val KEY_LAST_EDIT_USAGE = "avd_last_edit_usage_v1"
         private const val KEY_CUSTOM_PHOTO_MODEL_PATH = "avd_custom_photo_model_path_v1"
+        private const val KEY_CUSTOM_PHOTO_MODEL_DECODER_PATH = "avd_custom_photo_model_decoder_path_v1"
         private const val KEY_CUSTOM_PHOTO_MODEL_NAME = "avd_custom_photo_model_name_v1"
         private const val KEY_CUSTOM_VIDEO_MODEL_PATH = "avd_custom_video_model_path_v1"
+        private const val KEY_CUSTOM_VIDEO_MODEL_DECODER_PATH = "avd_custom_video_model_decoder_path_v1"
         private const val KEY_CUSTOM_VIDEO_MODEL_NAME = "avd_custom_video_model_name_v1"
     }
 }
