@@ -117,7 +117,10 @@ fun AppNavigation(
                         state.activeTab,
                         state.wizardStep,
                         state.step2SubStep,
-                        state.settingsSubPage
+                        state.settingsSubPage,
+                        state.settingsModelsSubPage,
+                        state.settingsPricingSubPage,
+                        state.isHelpGuideOpen
                     ) {
                         scrollState.scrollTo(0)
                     }
@@ -214,14 +217,20 @@ fun AppNavigation(
                                 onClearEditUsage = viewModel::clearCurrentEditUsage,
                                 onResetLifetimeUsage = viewModel::resetLifetimeUsage,
                                 onImportCustomModel = viewModel::importCustomModel,
-                                onRemoveCustomModel = viewModel::removeCustomModel
+                                onRemoveCustomModel = viewModel::removeCustomModel,
+                                onSelectSettingsModelsSubPage = viewModel::setSettingsModelsSubPage,
+                                onSelectSettingsPricingSubPage = viewModel::setSettingsPricingSubPage,
+                                onNavigateSettingsPrevious = viewModel::navigateSettingsPrevious,
+                                onToggleApiKeysExpanded = viewModel::toggleApiKeysExpanded
                             )
                             MainTab.HELP -> HelpScreen(
                                 isSendingContact = state.isSendingContact,
                                 contactSubmitSuccess = state.contactSubmitSuccess,
                                 contactErrorMessage = state.contactErrorMessage,
                                 onResetContactState = viewModel::resetContactState,
-                                onSendContactMessage = viewModel::sendContactMessage
+                                onSendContactMessage = viewModel::sendContactMessage,
+                                isHelpGuideOpen = state.isHelpGuideOpen,
+                                onSetHelpGuideOpen = viewModel::setHelpGuideOpen
                             )
                         }
                     }
