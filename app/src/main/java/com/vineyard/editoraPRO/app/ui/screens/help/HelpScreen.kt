@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Code
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,6 +57,7 @@ import com.vineyard.Editpro.app.BuildConfig
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
+import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface2
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
 
@@ -72,6 +76,8 @@ fun HelpScreen(
     contactErrorMessage: String?,
     onResetContactState: () -> Unit,
     onSendContactMessage: (name: String, email: String, message: String) -> Unit,
+    isHelpGuideOpen: Boolean = false,
+    onSetHelpGuideOpen: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var expandedSectionId by rememberSaveable { mutableStateOf<String?>("purpose") }
@@ -181,305 +187,329 @@ fun HelpScreen(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // ---- Header Card with Contact Icon ----
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = EditoraSurface,
-            border = BorderStroke(1.dp, EditoraBorder)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = EditoraAccentCyan.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, EditoraAccentCyan.copy(alpha = 0.35f))
-                ) {
-                    Box(
-                        modifier = Modifier.padding(9.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
-                            contentDescription = null,
-                            tint = EditoraAccentCyan,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "editoraPRO Guide (A to Z)",
-                        color = EditoraTextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "Purpose, step-by-step usage & support",
-                        color = EditoraTextMuted,
-                        fontSize = 12.sp
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // Contact Icon in Help Header Area
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = EditoraAccentCyan.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, EditoraAccentCyan.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            onResetContactState()
-                            showContactDialog = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Email,
-                            contentDescription = "Contact Us",
-                            tint = EditoraAccentCyan,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Contact",
-                            color = EditoraAccentCyan,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-        }
-
-        // ---- Expandable A-to-Z Help Dropdown Cards ----
-        guideSections.forEach { section ->
-            val isExpanded = expandedSectionId == section.id
+        if (!isHelpGuideOpen) {
+            // ---- Option 1: Help (Opens A-to-Z Guide Dropdowns View) ----
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp)),
+                    .clip(RoundedCornerShape(14.dp))
+                    .testTag("help_open_guide_card"),
                 shape = RoundedCornerShape(14.dp),
                 color = EditoraSurface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (isExpanded) EditoraAccentCyan.copy(alpha = 0.45f) else EditoraBorder
-                )
+                border = BorderStroke(1.dp, EditoraBorder)
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                expandedSectionId = if (isExpanded) null else section.id
-                            }
-                            .padding(horizontal = 14.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = section.icon,
-                            contentDescription = null,
-                            tint = if (isExpanded) EditoraAccentCyan else EditoraTextMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = section.title,
-                                color = EditoraTextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = section.subtitle,
-                                color = EditoraTextMuted,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Icon(
-                            imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = if (isExpanded) "Collapse" else "Expand",
-                            tint = if (isExpanded) EditoraAccentCyan else EditoraTextMuted,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = isExpanded,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut()
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            HorizontalDivider(thickness = 1.dp, color = EditoraBorder)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            section.details.forEach { bullet ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    Text(
-                                        text = "•",
-                                        color = EditoraAccentCyan,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(end = 8.dp)
-                                    )
-                                    Text(
-                                        text = bullet,
-                                        color = EditoraTextMuted,
-                                        fontSize = 13.sp,
-                                        lineHeight = 19.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---- About editoraPRO Section (Inside Help Page) ----
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = EditoraSurface,
-            border = BorderStroke(1.dp, EditoraBorder)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Outlined.Info,
-                        contentDescription = null,
-                        tint = EditoraAccentCyan,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "About editoraPRO",
-                        color = EditoraTextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Text(
-                    text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
-                    color = EditoraTextMuted,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    text = "Built with Kotlin, Coroutines, Jetpack Compose, QuickJS, OpenGL ES 3.0, MediaPipe & EdgeSAM for Android.",
-                    color = EditoraTextMuted,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp
-                )
-
-                HorizontalDivider(
-                    thickness = 1.dp,
-                    color = EditoraBorder,
-                    modifier = Modifier.padding(vertical = 4.dp)
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Developer",
-                        color = EditoraTextMuted,
-                        fontSize = 12.sp
-                    )
-                    Text(
-                        text = "Vineyard Tech",
-                        color = EditoraAccentCyan,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-
-        // ---- Support & Feedback Card ----
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp)),
-            shape = RoundedCornerShape(14.dp),
-            color = EditoraSurface,
-            border = BorderStroke(1.dp, EditoraBorder)
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "Support & Feedback",
-                    color = EditoraAccentCyan,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)
-                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            onResetContactState()
-                            showContactDialog = true
-                        }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .clickable { onSetHelpGuideOpen(true) }
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Email,
-                        contentDescription = null,
-                        tint = EditoraAccentCyan,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = EditoraAccentCyan.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, EditoraAccentCyan.copy(alpha = 0.35f))
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
+                                contentDescription = null,
+                                tint = EditoraAccentCyan,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Contact Us",
+                            text = "Help",
                             color = EditoraTextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Send a message, feedback, or bug report",
+                            text = "Step-by-step A-to-Z usage guide & features",
                             color = EditoraTextMuted,
                             fontSize = 12.sp
                         )
                     }
                     Icon(
                         imageVector = Icons.Rounded.ChevronRight,
-                        contentDescription = null,
+                        contentDescription = "Open Help guide",
                         tint = EditoraTextMuted,
                         modifier = Modifier.size(20.dp)
                     )
+                }
+            }
+
+            // ---- Option 2: About editoraPRO ----
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = EditoraSurface,
+                border = BorderStroke(1.dp, EditoraBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            tint = EditoraAccentCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "About editoraPRO",
+                            color = EditoraTextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Text(
+                        text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                        color = EditoraTextMuted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Built with Kotlin, Coroutines, Jetpack Compose, QuickJS, OpenGL ES 3.0, MediaPipe & EdgeSAM for Android.",
+                        color = EditoraTextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = EditoraBorder,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Developer",
+                            color = EditoraTextMuted,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = "Vineyard Tech",
+                            color = EditoraAccentCyan,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // ---- Option 3: Support & Feedback ----
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp)),
+                shape = RoundedCornerShape(14.dp),
+                color = EditoraSurface,
+                border = BorderStroke(1.dp, EditoraBorder)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Support & Feedback",
+                        color = EditoraAccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onResetContactState()
+                                showContactDialog = true
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Email,
+                            contentDescription = null,
+                            tint = EditoraAccentCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Contact Us",
+                                color = EditoraTextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Send a message, feedback, or bug report",
+                                color = EditoraTextMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = EditoraTextMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            // ---- Sub-View: A-to-Z Help Guide Dropdown Cards ----
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = EditoraSurface,
+                border = BorderStroke(1.dp, EditoraBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = EditoraSurface2,
+                        border = BorderStroke(1.dp, EditoraBorder)
+                    ) {
+                        IconButton(
+                            onClick = { onSetHelpGuideOpen(false) },
+                            modifier = Modifier
+                                .size(38.dp)
+                                .testTag("help_guide_back_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back to Help menu",
+                                tint = EditoraAccentCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Help Guide (A to Z)",
+                            color = EditoraTextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Tap any section below to expand details",
+                            color = EditoraTextMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+            }
+
+            guideSections.forEach { section ->
+                val isExpanded = expandedSectionId == section.id
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp)),
+                    shape = RoundedCornerShape(14.dp),
+                    color = EditoraSurface,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isExpanded) EditoraAccentCyan.copy(alpha = 0.45f) else EditoraBorder
+                    )
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    expandedSectionId = if (isExpanded) null else section.id
+                                }
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = section.icon,
+                                contentDescription = null,
+                                tint = if (isExpanded) EditoraAccentCyan else EditoraTextMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = section.title,
+                                    color = EditoraTextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = section.subtitle,
+                                    color = EditoraTextMuted,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                tint = if (isExpanded) EditoraAccentCyan else EditoraTextMuted,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = isExpanded,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                HorizontalDivider(thickness = 1.dp, color = EditoraBorder)
+                                Spacer(modifier = Modifier.height(2.dp))
+                                section.details.forEach { bullet ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Text(
+                                            text = "•",
+                                            color = EditoraAccentCyan,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(end = 8.dp)
+                                        )
+                                        Text(
+                                            text = bullet,
+                                            color = EditoraTextMuted,
+                                            fontSize = 13.sp,
+                                            lineHeight = 19.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
