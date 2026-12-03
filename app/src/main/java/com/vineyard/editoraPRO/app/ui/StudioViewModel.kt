@@ -117,6 +117,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun createInitialState(): AppState {
         val provider = prefs.getProviderMode()
+        val keys = prefs.getApiKeys(provider)
         val recoveredCrash = crashManager.loadOrRecoverCrashReport()
         val lastSnapshot = crashManager.getLatestSnapshot()
         val customPhotoInfo = resolveSavedCustomModelInfo(CustomVisionModelType.PHOTO_DETAIL)
@@ -124,7 +125,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val base = AppState(
             apiProvider = provider,
             thinkingLevel = prefs.getThinkingLevel(),
-            apiKeys = prefs.getApiKeys(provider),
+            apiKeys = keys,
+            isApiKeysExpanded = prefs.isApiKeysExpanded(defaultWhenUnset = keys.isEmpty()),
             cycleIdx = prefs.getCycleIndex(provider),
             models = prefs.getModels(provider),
             selectedModel = prefs.getSelectedModel(provider),
@@ -212,7 +214,52 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setSettingsSubPage(page: Int) {
-        _uiState.update { it.copy(settingsSubPage = page.coerceIn(1, 3)) }
+        val target = page.coerceIn(1, 3)
+        _uiState.update { st ->
+            st.copy(
+                settingsSubPage = target,
+                settingsModelsSubPage = if (target == 2 && st.settingsSubPage != 2) 1 else st.settingsModelsSubPage,
+                settingsPricingSubPage = if (target == 3 && st.settingsSubPage != 3) 1 else st.settingsPricingSubPage
+            )
+        }
+    }
+
+    fun setSettingsModelsSubPage(subPage: Int) {
+        _uiState.update {
+            it.copy(
+                settingsSubPage = 2,
+                settingsModelsSubPage = subPage.coerceIn(1, 2)
+            )
+        }
+    }
+
+    fun setSettingsPricingSubPage(subPage: Int) {
+        _uiState.update {
+            it.copy(
+                settingsSubPage = 3,
+                settingsPricingSubPage = subPage.coerceIn(1, 2)
+            )
+        }
+    }
+
+    fun navigateSettingsPrevious() {
+        _uiState.update { st ->
+            when {
+                st.settingsSubPage == 3 && st.settingsPricingSubPage > 1 ->
+                    st.copy(settingsPricingSubPage = 1)
+                st.settingsSubPage == 3 ->
+                    st.copy(settingsSubPage = 2, settingsModelsSubPage = 2)
+                st.settingsSubPage == 2 && st.settingsModelsSubPage > 1 ->
+                    st.copy(settingsModelsSubPage = 1)
+                st.settingsSubPage == 2 ->
+                    st.copy(settingsSubPage = 1)
+                else -> st
+            }
+        }
+    }
+
+    fun setHelpGuideOpen(open: Boolean) {
+        _uiState.update { it.copy(isHelpGuideOpen = open) }
     }
 
     fun handleBackPress(): Boolean {
@@ -221,8 +268,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             toggleMaskEditMode()
             return true
         }
-        if (st.activeTab == MainTab.SETTINGS && st.settingsSubPage > 1) {
-            setSettingsSubPage(st.settingsSubPage - 1)
+        if (st.activeTab == MainTab.HELP && st.isHelpGuideOpen) {
+            setHelpGuideOpen(false)
+            return true
+        }
+        if (st.activeTab == MainTab.SETTINGS && (
+                st.settingsSubPage > 1 ||
+                    (st.settingsSubPage == 2 && st.settingsModelsSubPage > 1) ||
+                    (st.settingsSubPage == 3 && st.settingsPricingSubPage > 1)
+                )
+        ) {
+            navigateSettingsPrevious()
             return true
         }
         if (st.activeTab != MainTab.STUDIO) {
@@ -278,6 +334,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 apiProvider = mode,
                 apiKeys = keys,
+                isApiKeysExpanded = prefs.isApiKeysExpanded(defaultWhenUnset = keys.isEmpty()),
                 cycleIdx = cycle,
                 models = models,
                 selectedModel = selModel,
@@ -289,6 +346,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 "(${keys.size} key(s), ${models.size} cached model(s), Visual QA default: ${if (qaDefault) "ON" else "OFF"})."
         )
         showToast("Switched to ${if (mode == ProviderMode.AI_STUDIO) "AI Studio (v1beta)" else "Vertex AI"}")
+    }
+
+    fun setApiKeysExpanded(expanded: Boolean) {
+        prefs.setApiKeysExpanded(expanded)
+        _uiState.update { it.copy(isApiKeysExpanded = expanded) }
+    }
+
+    fun toggleApiKeysExpanded() {
+        setApiKeysExpanded(!_uiState.value.isApiKeysExpanded)
     }
 
     fun addApiKey(rawKey: String) {
