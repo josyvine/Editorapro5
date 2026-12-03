@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.DropdownMenu
@@ -104,6 +106,10 @@ fun SettingsScreen(
     onResetLifetimeUsage: () -> Unit = {},
     onImportCustomModel: (Uri, CustomVisionModelType) -> Unit = { _, _ -> },
     onRemoveCustomModel: (CustomVisionModelType) -> Unit = {},
+    onSelectSettingsModelsSubPage: (Int) -> Unit = {},
+    onSelectSettingsPricingSubPage: (Int) -> Unit = {},
+    onNavigateSettingsPrevious: () -> Unit = {},
+    onToggleApiKeysExpanded: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var apiKeyInput by remember { mutableStateOf("") }
@@ -117,6 +123,8 @@ fun SettingsScreen(
         }
     }
     val currentPage = state.settingsSubPage.coerceIn(1, 3)
+    val modelsSubPage = state.settingsModelsSubPage.coerceIn(1, 2)
+    val pricingSubPage = state.settingsPricingSubPage.coerceIn(1, 2)
 
     val photoModelPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -145,9 +153,31 @@ fun SettingsScreen(
             onSelectPage = onSelectSettingsPage
         )
 
+        if (currentPage == 2) {
+            SettingsSubStepBar(
+                activeSubStep = modelsSubPage,
+                firstLabel = "2A. Server Models",
+                secondLabel = "2B. Render & Vision",
+                firstDone = state.selectedModel.isNotBlank(),
+                secondDone = state.customPhotoModelInfo != null || state.customVideoModelInfo != null,
+                testTagPrefix = "settings_models_subtab",
+                onSelectSubStep = onSelectSettingsModelsSubPage
+            )
+        } else if (currentPage == 3) {
+            SettingsSubStepBar(
+                activeSubStep = pricingSubPage,
+                firstLabel = "3A. Token Ledger",
+                secondLabel = "3B. Model Pricing",
+                firstDone = state.usageRecords.isNotEmpty() || state.lifetimeTotalTokens > 0L,
+                secondDone = state.customPricingOverrides.isNotEmpty(),
+                testTagPrefix = "settings_pricing_subtab",
+                onSelectSubStep = onSelectSettingsPricingSubPage
+            )
+        }
+
         when (currentPage) {
             1 -> {
-                // Page 1: API Provider Mode + Gemini API Keys (Auto-Cycle)
+                // Page 1: API Provider Mode + Gemini API Keys (Auto-Cycle, collapsible)
                 EditoraCard {
                     CardStepHeader(
                         stepNumber = null,
@@ -171,67 +201,145 @@ fun SettingsScreen(
                 }
 
                 EditoraCard {
-                    CardStepHeader(
-                        stepNumber = null,
-                        title = "Gemini API Keys (Auto-Cycle)",
-                        pillText = "${state.apiKeys.size} key${if (state.apiKeys.size == 1) "" else "s"}",
-                        pillTone = if (state.apiKeys.isNotEmpty()) PillTone.READY else PillTone.NEUTRAL,
-                        pillTag = "cycle_status_badge"
-                    )
-                    Text(
-                        text = if (state.apiProvider == ProviderMode.VERTEX_AI) {
-                            "Add multiple Gemini Platform API keys. Each request automatically rotates to the next key in sequence to avoid single-key rate limits."
-                        } else {
-                            "Add multiple AI Studio API keys. Each request automatically rotates keys in sequence across v1beta endpoints."
-                        },
-                        color = EditoraTextMuted,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp
-                    )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { onToggleApiKeysExpanded() }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        EditoraTextField(
-                            value = apiKeyInput,
-                            onValueChange = { apiKeyInput = it },
-                            placeholder = if (state.apiProvider == ProviderMode.VERTEX_AI) {
-                                "Paste Gemini Platform API Key"
-                            } else {
-                                "Paste AI Studio API Key"
-                            },
-                            visualTransformation = PasswordVisualTransformation(),
-                            testTag = "api_key_input",
+                        Text(
+                            text = "Gemini API Keys (Auto-Cycle)",
+                            color = EditoraTextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
-                        EditoraButton(
-                            text = "Add",
-                            onClick = {
-                                onAddApiKey(apiKeyInput)
-                                if (apiKeyInput.trim().length >= 10) {
-                                    apiKeyInput = ""
-                                }
-                            },
-                            testTag = "add_key_button"
+                        Spacer(modifier = Modifier.width(8.dp))
+                        StatusPill(
+                            text = "${state.apiKeys.size} key${if (state.apiKeys.size == 1) "" else "s"}",
+                            tone = if (state.apiKeys.isNotEmpty()) PillTone.READY else PillTone.NEUTRAL,
+                            modifier = Modifier.testTag("cycle_status_badge")
                         )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = EditoraSurface2,
+                            border = BorderStroke(1.dp, EditoraBorder)
+                        ) {
+                            IconButton(
+                                onClick = onToggleApiKeysExpanded,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("api_keys_toggle_btn")
+                            ) {
+                                Icon(
+                                    imageVector = if (state.isApiKeysExpanded) {
+                                        Icons.Filled.KeyboardArrowUp
+                                    } else {
+                                        Icons.Filled.KeyboardArrowDown
+                                    },
+                                    contentDescription = if (state.isApiKeysExpanded) {
+                                        "Minimize API keys list"
+                                    } else {
+                                        "Expand API keys list"
+                                    },
+                                    tint = EditoraAccentCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
-                    if (state.apiKeys.isNotEmpty()) {
-                        Column(
+                    if (!state.isApiKeysExpanded) {
+                        val summaryLine = when {
+                            state.apiKeys.isEmpty() -> "No API keys added yet — tap to expand and add keys."
+                            nextKeyIdx in state.apiKeys.indices ->
+                                "Minimized • Next active: ${state.apiKeys[nextKeyIdx].masked()} • Tap to expand"
+                            else -> "Minimized • ${state.apiKeys.size} key(s) (all disabled) • Tap to expand"
+                        }
+                        Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("api_key_list"),
+                                .clickable(role = Role.Button) { onToggleApiKeysExpanded() },
+                            shape = RoundedCornerShape(10.dp),
+                            color = EditoraTerminalBg,
+                            border = BorderStroke(1.dp, EditoraBorder)
+                        ) {
+                            Text(
+                                text = summaryLine,
+                                style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                                color = EditoraTextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = state.isApiKeysExpanded) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            state.apiKeys.forEachIndexed { index, entry ->
-                                ApiKeyRow(
-                                    entry = entry,
-                                    isNext = index == nextKeyIdx,
-                                    index = index,
-                                    onEnable = { onEnableApiKey(index) },
-                                    onRemove = { onRemoveApiKey(index) }
+                            Text(
+                                text = if (state.apiProvider == ProviderMode.VERTEX_AI) {
+                                    "Add multiple Gemini Platform API keys. Each request automatically rotates to the next key in sequence to avoid single-key rate limits."
+                                } else {
+                                    "Add multiple AI Studio API keys. Each request automatically rotates keys in sequence across v1beta endpoints."
+                                },
+                                color = EditoraTextMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                EditoraTextField(
+                                    value = apiKeyInput,
+                                    onValueChange = { apiKeyInput = it },
+                                    placeholder = if (state.apiProvider == ProviderMode.VERTEX_AI) {
+                                        "Paste Gemini Platform API Key"
+                                    } else {
+                                        "Paste AI Studio API Key"
+                                    },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    testTag = "api_key_input",
+                                    modifier = Modifier.weight(1f)
                                 )
+                                EditoraButton(
+                                    text = "Add",
+                                    onClick = {
+                                        onAddApiKey(apiKeyInput)
+                                        if (apiKeyInput.trim().length >= 10) {
+                                            apiKeyInput = ""
+                                        }
+                                    },
+                                    testTag = "add_key_button"
+                                )
+                            }
+
+                            if (state.apiKeys.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("api_key_list"),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    state.apiKeys.forEachIndexed { index, entry ->
+                                        ApiKeyRow(
+                                            entry = entry,
+                                            isNext = index == nextKeyIdx,
+                                            index = index,
+                                            onEnable = { onEnableApiKey(index) },
+                                            onRemove = { onRemoveApiKey(index) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -247,273 +355,298 @@ fun SettingsScreen(
             }
 
             2 -> {
-                // Page 2: Live Server Models (+ Thinking Level) + Render Preferences + Custom Vision Models
-                EditoraCard {
-                    CardStepHeader(
-                        stepNumber = null,
-                        title = "Live Server Models",
-                        pillText = if (state.models.isEmpty()) "Not fetched" else "${state.models.size} live",
-                        pillTone = if (state.models.isNotEmpty()) PillTone.READY else PillTone.NEUTRAL,
-                        pillTag = "model_count_badge"
-                    )
-                    Text(
-                        text = if (state.apiProvider == ProviderMode.VERTEX_AI) {
-                            "Tap the fetch icon to verify available models directly against Gemini Platform (lunar-tag/global). Only your selected model is used."
-                        } else {
-                            "Tap the fetch icon to verify available models directly against Google AI Studio (v1beta). Only your selected model is used."
-                        },
-                        color = EditoraTextMuted,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val modelLabel = state.selectedModel.removePrefix("models/")
-                            .ifBlank { "-- Fetch live models first --" }
-                        EditoraDropdown(
-                            selectedLabel = modelLabel,
-                            options = state.models.map { it.name to it.shortName() },
-                            onSelect = onSelectModel,
-                            enabled = state.models.isNotEmpty(),
-                            testTag = "model_select",
-                            modifier = Modifier.weight(1f)
+                if (modelsSubPage == 1) {
+                    // Page 2A: Live Server Models (+ Thinking Level)
+                    EditoraCard {
+                        CardStepHeader(
+                            stepNumber = null,
+                            title = "Live Server Models",
+                            pillText = if (state.models.isEmpty()) "Not fetched" else "${state.models.size} live",
+                            pillTone = if (state.models.isNotEmpty()) PillTone.READY else PillTone.NEUTRAL,
+                            pillTag = "model_count_badge"
+                        )
+                        Text(
+                            text = if (state.apiProvider == ProviderMode.VERTEX_AI) {
+                                "Tap the fetch icon to verify available models directly against Gemini Platform (lunar-tag/global). Only your selected model is used."
+                            } else {
+                                "Tap the fetch icon to verify available models directly against Google AI Studio (v1beta). Only your selected model is used."
+                            },
+                            color = EditoraTextMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
                         )
 
-                        val infiniteTransition = rememberInfiniteTransition(label = "fetch_spin")
-                        val spinAngle by infiniteTransition.animateFloat(
-                            initialValue = 0f,
-                            targetValue = 360f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 850, easing = LinearEasing),
-                                repeatMode = RepeatMode.Restart
-                            ),
-                            label = "spin_deg"
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = EditoraSurface2,
-                            border = BorderStroke(1.dp, EditoraBorder)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(
-                                onClick = onFetchLiveModels,
-                                enabled = !state.isFetchingModels,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("fetch_models_button")
+                            val modelLabel = state.selectedModel.removePrefix("models/")
+                                .ifBlank { "-- Fetch live models first --" }
+                            EditoraDropdown(
+                                selectedLabel = modelLabel,
+                                options = state.models.map { it.name to it.shortName() },
+                                onSelect = onSelectModel,
+                                enabled = state.models.isNotEmpty(),
+                                testTag = "model_select",
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            val infiniteTransition = rememberInfiniteTransition(label = "fetch_spin")
+                            val spinAngle by infiniteTransition.animateFloat(
+                                initialValue = 0f,
+                                targetValue = 360f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(durationMillis = 850, easing = LinearEasing),
+                                    repeatMode = RepeatMode.Restart
+                                ),
+                                label = "spin_deg"
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = EditoraSurface2,
+                                border = BorderStroke(1.dp, EditoraBorder)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Refresh,
-                                    contentDescription = "Fetch live models from server",
-                                    tint = EditoraAccentCyan,
+                                IconButton(
+                                    onClick = onFetchLiveModels,
+                                    enabled = !state.isFetchingModels,
                                     modifier = Modifier
-                                        .size(20.dp)
-                                        .rotate(if (state.isFetchingModels) spinAngle else 0f)
-                                )
+                                        .size(48.dp)
+                                        .testTag("fetch_models_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = "Fetch live models from server",
+                                        tint = EditoraAccentCyan,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .rotate(if (state.isFetchingModels) spinAngle else 0f)
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    val selectedInfo = state.models.firstOrNull { it.name == state.selectedModel }
-                    AnimatedVisibility(visible = selectedInfo != null) {
-                        if (selectedInfo != null) {
-                            val (rateRule, knownRate) = ModelPricingCatalog.resolveRule(
-                                selectedInfo.name,
-                                state.customPricingOverrides
-                            )
+                        val selectedInfo = state.models.firstOrNull { it.name == state.selectedModel }
+                        AnimatedVisibility(visible = selectedInfo != null) {
+                            if (selectedInfo != null) {
+                                val (rateRule, knownRate) = ModelPricingCatalog.resolveRule(
+                                    selectedInfo.name,
+                                    state.customPricingOverrides
+                                )
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("model_info_box"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = EditoraTerminalBg,
+                                    border = BorderStroke(1.dp, EditoraBorder)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        if (selectedInfo.displayName.isNotBlank()) {
+                                            Text(
+                                                text = selectedInfo.displayName,
+                                                color = EditoraTextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        if (selectedInfo.description.isNotBlank()) {
+                                            Text(
+                                                text = selectedInfo.description,
+                                                color = EditoraTextMuted,
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp
+                                            )
+                                        }
+                                        if (selectedInfo.inputTokenLimit != null || selectedInfo.outputTokenLimit != null) {
+                                            Text(
+                                                text = "Limits: in=${selectedInfo.inputTokenLimit ?: "?"} • out=${selectedInfo.outputTokenLimit ?: "?"}",
+                                                style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                                                color = EditoraAccentCyan
+                                            )
+                                        }
+                                        val quotaText = when {
+                                            rateRule.freeTierRpm == null -> null
+                                            rateRule.freeTierRpm == 0 -> "Free Tier: Paid only (0/0)"
+                                            else -> "Free Tier: ${rateRule.freeTierRpm} RPM • ${rateRule.freeTierRpd ?: "?"} RPD"
+                                        }
+                                        val priceText = if (knownRate) {
+                                            "Rate: ${ModelPricingCatalog.formatUsd(rateRule.inputPer1M)}/1M in • ${ModelPricingCatalog.formatUsd(rateRule.outputPer1M)}/1M out"
+                                        } else {
+                                            "Rate: Unlisted (edit in 3. Pricing)"
+                                        }
+                                        Text(
+                                            text = if (quotaText != null) "$priceText | $quotaText" else priceText,
+                                            style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                                            color = EditoraSuccessGreen
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = state.apiProvider == ProviderMode.AI_STUDIO && state.selectedModel.isNotBlank()) {
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("model_info_box"),
-                                shape = RoundedCornerShape(10.dp),
-                                color = EditoraTerminalBg,
-                                border = BorderStroke(1.dp, EditoraBorder)
+                                    .testTag("thinking_level_wrap"),
+                                shape = RoundedCornerShape(12.dp),
+                                color = EditoraAccent.copy(alpha = 0.06f),
+                                border = BorderStroke(1.dp, EditoraAccent.copy(alpha = 0.22f))
                             ) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    if (selectedInfo.displayName.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Text(
-                                            text = selectedInfo.displayName,
-                                            color = EditoraTextPrimary,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
+                                            text = "Reasoning / Thinking Level (AI Studio)",
+                                            color = EditoraAccentCyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        StatusPill(
+                                            text = state.thinkingLevel.badgeLabel,
+                                            tone = PillTone.NEXT,
+                                            modifier = Modifier.testTag("thinking_level_badge")
                                         )
                                     }
-                                    if (selectedInfo.description.isNotBlank()) {
-                                        Text(
-                                            text = selectedInfo.description,
-                                            color = EditoraTextMuted,
-                                            fontSize = 11.sp,
-                                            lineHeight = 15.sp
-                                        )
-                                    }
-                                    if (selectedInfo.inputTokenLimit != null || selectedInfo.outputTokenLimit != null) {
-                                        Text(
-                                            text = "Limits: in=${selectedInfo.inputTokenLimit ?: "?"} • out=${selectedInfo.outputTokenLimit ?: "?"}",
-                                            style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
-                                            color = EditoraAccentCyan
-                                        )
-                                    }
-                                    val quotaText = when {
-                                        rateRule.freeTierRpm == null -> null
-                                        rateRule.freeTierRpm == 0 -> "Free Tier: Paid only (0/0)"
-                                        else -> "Free Tier: ${rateRule.freeTierRpm} RPM • ${rateRule.freeTierRpd ?: "?"} RPD"
-                                    }
-                                    val priceText = if (knownRate) {
-                                        "Rate: ${ModelPricingCatalog.formatUsd(rateRule.inputPer1M)}/1M in • ${ModelPricingCatalog.formatUsd(rateRule.outputPer1M)}/1M out"
-                                    } else {
-                                        "Rate: Unlisted (edit in 3. Pricing)"
-                                    }
+                                    EditoraDropdown(
+                                        selectedLabel = state.thinkingLevel.label,
+                                        options = ThinkingLevel.entries.map { it to it.label },
+                                        onSelect = onSelectThinkingLevel,
+                                        testTag = "thinking_level_select"
+                                    )
                                     Text(
-                                        text = if (quotaText != null) "$priceText | $quotaText" else priceText,
-                                        style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
-                                        color = EditoraSuccessGreen
+                                        text = "Applies thinkingLevel (Gemini 3 / 3.5 / 4) or mapped thinkingBudget (Gemini 2.5) automatically for the selected AI Studio model.",
+                                        color = EditoraTextMuted,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp
                                     )
                                 }
                             }
                         }
                     }
 
-                    AnimatedVisibility(visible = state.apiProvider == ProviderMode.AI_STUDIO && state.selectedModel.isNotBlank()) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("thinking_level_wrap"),
-                            shape = RoundedCornerShape(12.dp),
-                            color = EditoraAccent.copy(alpha = 0.06f),
-                            border = BorderStroke(1.dp, EditoraAccent.copy(alpha = 0.22f))
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Reasoning / Thinking Level (AI Studio)",
-                                        color = EditoraAccentCyan,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    StatusPill(
-                                        text = state.thinkingLevel.badgeLabel,
-                                        tone = PillTone.NEXT,
-                                        modifier = Modifier.testTag("thinking_level_badge")
-                                    )
-                                }
-                                EditoraDropdown(
-                                    selectedLabel = state.thinkingLevel.label,
-                                    options = ThinkingLevel.entries.map { it to it.label },
-                                    onSelect = onSelectThinkingLevel,
-                                    testTag = "thinking_level_select"
-                                )
-                                Text(
-                                    text = "Applies thinkingLevel (Gemini 3 / 3.5 / 4) or mapped thinkingBudget (Gemini 2.5) automatically for the selected AI Studio model.",
-                                    color = EditoraTextMuted,
-                                    fontSize = 11.sp,
-                                    lineHeight = 15.sp
-                                )
-                            }
-                        }
-                    }
-                }
-
-                EditoraCard {
-                    Text(
-                        text = "Render Preferences",
-                        color = EditoraTextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(text = "Export FPS", color = EditoraTextMuted, fontSize = 12.sp)
-                            EditoraDropdown(
-                                selectedLabel = if (state.exportFps == 24) "24 fps (Cinematic)" else "30 fps (Smooth)",
-                                options = listOf(24 to "24 fps (Cinematic)", 30 to "30 fps (Smooth)"),
-                                onSelect = onSelectExportFps,
-                                testTag = "fps_select"
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(text = "Max Canvas Edge", color = EditoraTextMuted, fontSize = 12.sp)
-                            EditoraDropdown(
-                                selectedLabel = if (state.maxCanvasEdge == 720) "720p (Fast Mobile)" else "1080p (HD)",
-                                options = listOf(720 to "720p (Fast Mobile)", 1080 to "1080p (HD)"),
-                                onSelect = onSelectMaxCanvasEdge,
-                                testTag = "res_select"
-                            )
+                        EditoraButton(
+                            text = "← Keys",
+                            onClick = onNavigateSettingsPrevious,
+                            tone = EditoraButtonTone.SECONDARY,
+                            testTag = "settings_prev_btn",
+                            modifier = Modifier.weight(1f)
+                        )
+                        EditoraButton(
+                            text = "Next: Render & Vision →",
+                            onClick = { onSelectSettingsModelsSubPage(2) },
+                            tone = EditoraButtonTone.SECONDARY,
+                            testTag = "settings_next_btn",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    // Page 2B: Render Preferences + Custom Vision Models
+                    EditoraCard {
+                        Text(
+                            text = "Render Preferences",
+                            color = EditoraTextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(text = "Export FPS", color = EditoraTextMuted, fontSize = 12.sp)
+                                EditoraDropdown(
+                                    selectedLabel = if (state.exportFps == 24) "24 fps (Cinematic)" else "30 fps (Smooth)",
+                                    options = listOf(24 to "24 fps (Cinematic)", 30 to "30 fps (Smooth)"),
+                                    onSelect = onSelectExportFps,
+                                    testTag = "fps_select"
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(text = "Max Canvas Edge", color = EditoraTextMuted, fontSize = 12.sp)
+                                EditoraDropdown(
+                                    selectedLabel = if (state.maxCanvasEdge == 720) "720p (Fast Mobile)" else "1080p (HD)",
+                                    options = listOf(720 to "720p (Fast Mobile)", 1080 to "1080p (HD)"),
+                                    onSelect = onSelectMaxCanvasEdge,
+                                    testTag = "res_select"
+                                )
+                            }
                         }
                     }
-                }
 
-                val pickerMimeTypes = remember {
-                    arrayOf(
-                        "application/zip",
-                        "application/x-zip-compressed",
-                        "application/octet-stream",
-                        "*/*"
+                    val pickerMimeTypes = remember {
+                        arrayOf(
+                            "application/zip",
+                            "application/x-zip-compressed",
+                            "application/octet-stream",
+                            "*/*"
+                        )
+                    }
+                    CustomVisionModelsSection(
+                        photoInfo = state.customPhotoModelInfo,
+                        videoInfo = state.customVideoModelInfo,
+                        isImporting = state.isImportingCustomModel,
+                        statusText = state.customModelStatusText,
+                        onPickPhotoModel = { photoModelPicker.launch(pickerMimeTypes) },
+                        onRemovePhotoModel = { onRemoveCustomModel(CustomVisionModelType.PHOTO_DETAIL) },
+                        onPickVideoModel = { videoModelPicker.launch(pickerMimeTypes) },
+                        onRemoveVideoModel = { onRemoveCustomModel(CustomVisionModelType.VIDEO_TRACKING) }
                     )
-                }
-                CustomVisionModelsSection(
-                    photoInfo = state.customPhotoModelInfo,
-                    videoInfo = state.customVideoModelInfo,
-                    isImporting = state.isImportingCustomModel,
-                    statusText = state.customModelStatusText,
-                    onPickPhotoModel = { photoModelPicker.launch(pickerMimeTypes) },
-                    onRemovePhotoModel = { onRemoveCustomModel(CustomVisionModelType.PHOTO_DETAIL) },
-                    onPickVideoModel = { videoModelPicker.launch(pickerMimeTypes) },
-                    onRemoveVideoModel = { onRemoveCustomModel(CustomVisionModelType.VIDEO_TRACKING) }
-                )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    EditoraButton(
-                        text = "← Keys",
-                        onClick = { onSelectSettingsPage(1) },
-                        tone = EditoraButtonTone.SECONDARY,
-                        testTag = "settings_prev_btn",
-                        modifier = Modifier.weight(1f)
-                    )
-                    EditoraButton(
-                        text = "Next: Pricing →",
-                        onClick = { onSelectSettingsPage(3) },
-                        tone = EditoraButtonTone.SECONDARY,
-                        testTag = "settings_next_btn",
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        EditoraButton(
+                            text = "← Server Models",
+                            onClick = onNavigateSettingsPrevious,
+                            tone = EditoraButtonTone.SECONDARY,
+                            testTag = "settings_prev_btn",
+                            modifier = Modifier.weight(1f)
+                        )
+                        EditoraButton(
+                            text = "Next: Pricing →",
+                            onClick = { onSelectSettingsPage(3) },
+                            tone = EditoraButtonTone.SECONDARY,
+                            testTag = "settings_next_btn",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
 
             else -> {
-                // Page 3: Token Usage & Model Pricing
+                // Page 3: Token Usage (3A) & Model Pricing (3B)
                 PricingSettingsPage(
                     state = state,
+                    pricingSubPage = pricingSubPage,
                     onToggleEstimateCostInFreeTier = onToggleEstimateCostInFreeTier,
                     onSavePricingOverride = onSavePricingOverride,
                     onResetPricingOverride = onResetPricingOverride,
                     onClearEditUsage = onClearEditUsage,
                     onResetLifetimeUsage = onResetLifetimeUsage,
-                    onPrevious = { onSelectSettingsPage(2) }
+                    onPrevious = onNavigateSettingsPrevious,
+                    onNextToModelPricing = { onSelectSettingsPricingSubPage(2) }
                 )
             }
         }
@@ -738,12 +871,14 @@ private fun CustomModelSlotCard(
 @Composable
 private fun PricingSettingsPage(
     state: AppState,
+    pricingSubPage: Int,
     onToggleEstimateCostInFreeTier: (Boolean) -> Unit,
     onSavePricingOverride: (String, Double, Double, Double?, Double?) -> Unit,
     onResetPricingOverride: (String) -> Unit,
     onClearEditUsage: () -> Unit,
     onResetLifetimeUsage: () -> Unit,
-    onPrevious: () -> Unit
+    onPrevious: () -> Unit,
+    onNextToModelPricing: () -> Unit
 ) {
     val activeModelNorm = ModelPricingCatalog.normalizeModelId(
         state.selectedModel.ifBlank { "gemini-3.5-flash-lite" }
@@ -764,106 +899,331 @@ private fun PricingSettingsPage(
 
     val summary = state.editCostSummary
 
-    // Card 1: Current Edit Per-Section Breakdown + Lifetime Summary
-    EditoraCard {
-        CardStepHeader(
-            stepNumber = null,
-            title = "Edit Token & Cost Ledger",
-            pillText = ModelPricingCatalog.formatUsd(summary.totalCostUsd),
-            pillTone = if (summary.totalTokens > 0) PillTone.READY else PillTone.NEUTRAL,
-            pillTag = "pricing_edit_total_pill"
-        )
-        Text(
-            text = "Exact token consumption captured from Gemini API usageMetadata per section (thinking tokens are billed at output rate).",
-            color = EditoraTextMuted,
-            fontSize = 12.sp,
-            lineHeight = 16.sp
-        )
+    if (pricingSubPage == 1) {
+        // Page 3A: Current Edit Per-Section Breakdown + Lifetime Summary
+        EditoraCard {
+            CardStepHeader(
+                stepNumber = null,
+                title = "Edit Token & Cost Ledger",
+                pillText = ModelPricingCatalog.formatUsd(summary.totalCostUsd),
+                pillTone = if (summary.totalTokens > 0) PillTone.READY else PillTone.NEUTRAL,
+                pillTag = "pricing_edit_total_pill"
+            )
+            Text(
+                text = "Exact token consumption captured from Gemini API usageMetadata per section (thinking tokens are billed at output rate).",
+                color = EditoraTextMuted,
+                fontSize = 12.sp,
+                lineHeight = 16.sp
+            )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Estimate Paid USD Rates",
-                    color = EditoraTextPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = if (state.estimateCostInFreeTier) {
-                        "Calculating equivalent USD cost using catalog/custom rates"
-                    } else {
-                        "Free-tier zero mode ($0.0000); token counts still tracked"
-                    },
-                    color = EditoraTextMuted,
-                    fontSize = 11.sp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Estimate Paid USD Rates",
+                        color = EditoraTextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (state.estimateCostInFreeTier) {
+                            "Calculating equivalent USD cost using catalog/custom rates"
+                        } else {
+                            "Free-tier zero mode ($0.0000); token counts still tracked"
+                        },
+                        color = EditoraTextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = state.estimateCostInFreeTier,
+                    onCheckedChange = onToggleEstimateCostInFreeTier,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = EditoraBg,
+                        checkedTrackColor = EditoraAccentCyan
+                    )
                 )
             }
-            Switch(
-                checked = state.estimateCostInFreeTier,
-                onCheckedChange = onToggleEstimateCostInFreeTier,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = EditoraBg,
-                    checkedTrackColor = EditoraAccentCyan
-                )
-            )
-        }
 
-        if (summary.byStage.isEmpty()) {
+            if (summary.byStage.isEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = EditoraTerminalBg,
+                    border = BorderStroke(1.dp, EditoraBorder)
+                ) {
+                    Text(
+                        text = "No API calls recorded for the current edit yet. Run Reference Analysis or Build AI Edit to see per-section token & cost breakdown.",
+                        color = EditoraTextMuted,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    summary.byStage.forEach { sec ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = EditoraTerminalBg,
+                            border = BorderStroke(1.dp, EditoraBorder)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${sec.stage.label} (${sec.callCount}x)",
+                                        color = EditoraTextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = ModelPricingCatalog.formatUsd(sec.totalCostUsd),
+                                        style = EditoraMonoStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                                        color = EditoraSuccessGreen
+                                    )
+                                }
+                                Text(
+                                    text = "in=${ModelPricingCatalog.formatTokens(sec.promptTokens)} • out=${ModelPricingCatalog.formatTokens(sec.candidatesTokens)} • think=${ModelPricingCatalog.formatTokens(sec.thoughtsTokens)} • total=${ModelPricingCatalog.formatTokens(sec.totalTokens)}",
+                                    style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                                    color = EditoraAccentCyan
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp),
-                color = EditoraTerminalBg,
-                border = BorderStroke(1.dp, EditoraBorder)
+                color = EditoraAccent.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, EditoraAccent.copy(alpha = 0.25f))
             ) {
-                Text(
-                    text = "No API calls recorded for the current edit yet. Run Reference Analysis or Build AI Edit to see per-section token & cost breakdown.",
-                    color = EditoraTextMuted,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    modifier = Modifier.padding(10.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Current Edit Total (${summary.totalCalls} call(s))",
+                            color = EditoraTextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${ModelPricingCatalog.formatTokens(summary.totalTokens)} tok • ${ModelPricingCatalog.formatUsd(summary.totalCostUsd)}",
+                            style = EditoraMonoStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                            color = EditoraAccentCyan
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Lifetime Accumulated",
+                            color = EditoraTextMuted,
+                            fontSize = 11.5.sp
+                        )
+                        Text(
+                            text = "${ModelPricingCatalog.formatTokens(state.lifetimeTotalTokens.toInt().coerceAtLeast(0))} tok • ${ModelPricingCatalog.formatUsd(state.lifetimeTotalCostUsd)}",
+                            style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                            color = EditoraTextPrimary
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                EditoraButton(
+                    text = "Clear Edit",
+                    onClick = onClearEditUsage,
+                    tone = EditoraButtonTone.SECONDARY,
+                    enabled = summary.totalCalls > 0,
+                    testTag = "pricing_clear_edit_btn",
+                    modifier = Modifier.weight(1f)
+                )
+                EditoraButton(
+                    text = "Reset Lifetime",
+                    onClick = onResetLifetimeUsage,
+                    tone = EditoraButtonTone.DANGER,
+                    enabled = state.lifetimeTotalTokens > 0L,
+                    testTag = "pricing_reset_lifetime_btn",
+                    modifier = Modifier.weight(1f)
                 )
             }
-        } else {
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            EditoraButton(
+                text = "← Render & Vision",
+                onClick = onPrevious,
+                tone = EditoraButtonTone.SECONDARY,
+                testTag = "settings_prev_btn",
+                modifier = Modifier.weight(1f)
+            )
+            EditoraButton(
+                text = "Next: Model Pricing →",
+                onClick = onNextToModelPricing,
+                tone = EditoraButtonTone.SECONDARY,
+                testTag = "settings_next_btn",
+                modifier = Modifier.weight(1f)
+            )
+        }
+    } else {
+        // Page 3B: Model Rate Editor & Catalog
+        EditoraCard {
+            CardStepHeader(
+                stepNumber = null,
+                title = "Model Pricing ($ / 1M Tokens)",
+                pillText = if (editingRule.isCustomOverride) "Custom" else if (isKnown) "Official" else "Unlisted",
+                pillTone = if (editingRule.isCustomOverride) PillTone.NEXT else if (isKnown) PillTone.READY else PillTone.NEUTRAL
+            )
+            Text(
+                text = "Gemini APIs do not publish pricing dynamically. Built-in rates match Google AI Studio; you can edit and save overrides per model anytime.",
+                color = EditoraTextMuted,
+                fontSize = 12.sp,
+                lineHeight = 16.sp
+            )
+
+            val candidateModelIds = remember(state.models, state.selectedModel) {
+                val fromCatalog = ModelPricingCatalog.DEFAULT_RULES.map { it.modelId }
+                val fromServer = state.models.map { ModelPricingCatalog.normalizeModelId(it.name) }
+                val current = ModelPricingCatalog.normalizeModelId(state.selectedModel)
+                (listOfNotNull(current.takeIf { it.isNotBlank() }) + fromServer + fromCatalog).distinct()
+            }
+            EditoraDropdown(
+                selectedLabel = editingModelId,
+                options = candidateModelIds.map { it to it },
+                onSelect = { editingModelId = it },
+                testTag = "pricing_model_select"
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(text = "Input $/1M", color = EditoraTextMuted, fontSize = 11.5.sp)
+                    EditoraTextField(
+                        value = inputRateStr,
+                        onValueChange = { inputRateStr = it },
+                        placeholder = "0.30",
+                        testTag = "pricing_input_rate"
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(text = "Output+Think $/1M", color = EditoraTextMuted, fontSize = 11.5.sp)
+                    EditoraTextField(
+                        value = outputRateStr,
+                        onValueChange = { outputRateStr = it },
+                        placeholder = "2.50",
+                        testTag = "pricing_output_rate"
+                    )
+                }
+            }
+
+            if (editingRule.hasTieredPricing) {
+                Text(
+                    text = "Tier >200K input: ${ModelPricingCatalog.formatUsd(editingRule.inputOver200kPer1M ?: editingRule.inputPer1M)} in • ${ModelPricingCatalog.formatUsd(editingRule.outputOver200kPer1M ?: editingRule.outputPer1M)} out",
+                    style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                    color = EditoraWarn
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                EditoraButton(
+                    text = "Save Rate",
+                    onClick = {
+                        val inVal = inputRateStr.trim().toDoubleOrNull() ?: editingRule.inputPer1M
+                        val outVal = outputRateStr.trim().toDoubleOrNull() ?: editingRule.outputPer1M
+                        onSavePricingOverride(
+                            editingModelId,
+                            inVal,
+                            outVal,
+                            editingRule.inputOver200kPer1M,
+                            editingRule.outputOver200kPer1M
+                        )
+                    },
+                    testTag = "pricing_save_rate_btn",
+                    modifier = Modifier.weight(1f)
+                )
+                EditoraButton(
+                    text = "Reset Default",
+                    onClick = { onResetPricingOverride(editingModelId) },
+                    tone = EditoraButtonTone.SECONDARY,
+                    enabled = editingRule.isCustomOverride,
+                    testTag = "pricing_reset_rate_btn",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                summary.byStage.forEach { sec ->
+                ModelPricingCatalog.DEFAULT_RULES.forEach { baseRule ->
+                    val (effRule, _) = ModelPricingCatalog.resolveRule(baseRule.modelId, state.customPricingOverrides)
+                    val rpmLabel = when (effRule.freeTierRpm) {
+                        null -> ""
+                        0 -> " • Paid"
+                        else -> " • ${effRule.freeTierRpm} RPM/${effRule.freeTierRpd ?: "?"} RPD"
+                    }
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = EditoraTerminalBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { editingModelId = baseRule.modelId },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (editingModelId == baseRule.modelId) EditoraAccent.copy(alpha = 0.14f) else EditoraTerminalBg,
                         border = BorderStroke(1.dp, EditoraBorder)
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "${sec.stage.label} (${sec.callCount}x)",
-                                    color = EditoraTextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = ModelPricingCatalog.formatUsd(sec.totalCostUsd),
-                                    style = EditoraMonoStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
-                                    color = EditoraSuccessGreen
-                                )
-                            }
                             Text(
-                                text = "in=${ModelPricingCatalog.formatTokens(sec.promptTokens)} • out=${ModelPricingCatalog.formatTokens(sec.candidatesTokens)} • think=${ModelPricingCatalog.formatTokens(sec.thoughtsTokens)} • total=${ModelPricingCatalog.formatTokens(sec.totalTokens)}",
+                                text = baseRule.modelId + if (effRule.isCustomOverride) " *" else "",
+                                style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                                color = EditoraTextPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${ModelPricingCatalog.formatUsd(effRule.inputPer1M)} / ${ModelPricingCatalog.formatUsd(effRule.outputPer1M)}$rpmLabel",
                                 style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
                                 color = EditoraAccentCyan
                             )
@@ -873,217 +1233,14 @@ private fun PricingSettingsPage(
             }
         }
 
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            color = EditoraAccent.copy(alpha = 0.08f),
-            border = BorderStroke(1.dp, EditoraAccent.copy(alpha = 0.25f))
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Current Edit Total (${summary.totalCalls} call(s))",
-                        color = EditoraTextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "${ModelPricingCatalog.formatTokens(summary.totalTokens)} tok • ${ModelPricingCatalog.formatUsd(summary.totalCostUsd)}",
-                        style = EditoraMonoStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
-                        color = EditoraAccentCyan
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Lifetime Accumulated",
-                        color = EditoraTextMuted,
-                        fontSize = 11.5.sp
-                    )
-                    Text(
-                        text = "${ModelPricingCatalog.formatTokens(state.lifetimeTotalTokens.toInt().coerceAtLeast(0))} tok • ${ModelPricingCatalog.formatUsd(state.lifetimeTotalCostUsd)}",
-                        style = EditoraMonoStyle.copy(fontSize = 11.sp),
-                        color = EditoraTextPrimary
-                    )
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            EditoraButton(
-                text = "Clear Edit",
-                onClick = onClearEditUsage,
-                tone = EditoraButtonTone.SECONDARY,
-                enabled = summary.totalCalls > 0,
-                testTag = "pricing_clear_edit_btn",
-                modifier = Modifier.weight(1f)
-            )
-            EditoraButton(
-                text = "Reset Lifetime",
-                onClick = onResetLifetimeUsage,
-                tone = EditoraButtonTone.DANGER,
-                enabled = state.lifetimeTotalTokens > 0L,
-                testTag = "pricing_reset_lifetime_btn",
-                modifier = Modifier.weight(1f)
-            )
-        }
+        EditoraButton(
+            text = "← Previous: Token Ledger",
+            onClick = onPrevious,
+            tone = EditoraButtonTone.SECONDARY,
+            testTag = "settings_prev_btn",
+            modifier = Modifier.fillMaxWidth()
+        )
     }
-
-    // Card 2: Model Rate Editor & Catalog
-    EditoraCard {
-        CardStepHeader(
-            stepNumber = null,
-            title = "Model Pricing ($ / 1M Tokens)",
-            pillText = if (editingRule.isCustomOverride) "Custom" else if (isKnown) "Official" else "Unlisted",
-            pillTone = if (editingRule.isCustomOverride) PillTone.NEXT else if (isKnown) PillTone.READY else PillTone.NEUTRAL
-        )
-        Text(
-            text = "Gemini APIs do not publish pricing dynamically. Built-in rates match Google AI Studio; you can edit and save overrides per model anytime.",
-            color = EditoraTextMuted,
-            fontSize = 12.sp,
-            lineHeight = 16.sp
-        )
-
-        val candidateModelIds = remember(state.models, state.selectedModel) {
-            val fromCatalog = ModelPricingCatalog.DEFAULT_RULES.map { it.modelId }
-            val fromServer = state.models.map { ModelPricingCatalog.normalizeModelId(it.name) }
-            val current = ModelPricingCatalog.normalizeModelId(state.selectedModel)
-            (listOfNotNull(current.takeIf { it.isNotBlank() }) + fromServer + fromCatalog).distinct()
-        }
-        EditoraDropdown(
-            selectedLabel = editingModelId,
-            options = candidateModelIds.map { it to it },
-            onSelect = { editingModelId = it },
-            testTag = "pricing_model_select"
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(text = "Input $/1M", color = EditoraTextMuted, fontSize = 11.5.sp)
-                EditoraTextField(
-                    value = inputRateStr,
-                    onValueChange = { inputRateStr = it },
-                    placeholder = "0.30",
-                    testTag = "pricing_input_rate"
-                )
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(text = "Output+Think $/1M", color = EditoraTextMuted, fontSize = 11.5.sp)
-                EditoraTextField(
-                    value = outputRateStr,
-                    onValueChange = { outputRateStr = it },
-                    placeholder = "2.50",
-                    testTag = "pricing_output_rate"
-                )
-            }
-        }
-
-        if (editingRule.hasTieredPricing) {
-            Text(
-                text = "Tier >200K input: ${ModelPricingCatalog.formatUsd(editingRule.inputOver200kPer1M ?: editingRule.inputPer1M)} in • ${ModelPricingCatalog.formatUsd(editingRule.outputOver200kPer1M ?: editingRule.outputPer1M)} out",
-                style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
-                color = EditoraWarn
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            EditoraButton(
-                text = "Save Rate",
-                onClick = {
-                    val inVal = inputRateStr.trim().toDoubleOrNull() ?: editingRule.inputPer1M
-                    val outVal = outputRateStr.trim().toDoubleOrNull() ?: editingRule.outputPer1M
-                    onSavePricingOverride(
-                        editingModelId,
-                        inVal,
-                        outVal,
-                        editingRule.inputOver200kPer1M,
-                        editingRule.outputOver200kPer1M
-                    )
-                },
-                testTag = "pricing_save_rate_btn",
-                modifier = Modifier.weight(1f)
-            )
-            EditoraButton(
-                text = "Reset Default",
-                onClick = { onResetPricingOverride(editingModelId) },
-                tone = EditoraButtonTone.SECONDARY,
-                enabled = editingRule.isCustomOverride,
-                testTag = "pricing_reset_rate_btn",
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            ModelPricingCatalog.DEFAULT_RULES.forEach { baseRule ->
-                val (effRule, _) = ModelPricingCatalog.resolveRule(baseRule.modelId, state.customPricingOverrides)
-                val rpmLabel = when (effRule.freeTierRpm) {
-                    null -> ""
-                    0 -> " • Paid"
-                    else -> " • ${effRule.freeTierRpm} RPM/${effRule.freeTierRpd ?: "?"} RPD"
-                }
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { editingModelId = baseRule.modelId },
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (editingModelId == baseRule.modelId) EditoraAccent.copy(alpha = 0.14f) else EditoraTerminalBg,
-                    border = BorderStroke(1.dp, EditoraBorder)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = baseRule.modelId + if (effRule.isCustomOverride) " *" else "",
-                            style = EditoraMonoStyle.copy(fontSize = 11.sp),
-                            color = EditoraTextPrimary,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${ModelPricingCatalog.formatUsd(effRule.inputPer1M)} / ${ModelPricingCatalog.formatUsd(effRule.outputPer1M)}$rpmLabel",
-                            style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
-                            color = EditoraAccentCyan
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    EditoraButton(
-        text = "← Previous: Models & Render",
-        onClick = onPrevious,
-        tone = EditoraButtonTone.SECONDARY,
-        testTag = "settings_prev_btn",
-        modifier = Modifier.fillMaxWidth()
-    )
 }
 
 @Composable
@@ -1134,6 +1291,65 @@ private fun SettingsSubPageBar(
                         text = label,
                         color = fg,
                         fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSubStepBar(
+    activeSubStep: Int,
+    firstLabel: String,
+    secondLabel: String,
+    firstDone: Boolean,
+    secondDone: Boolean,
+    testTagPrefix: String,
+    onSelectSubStep: (Int) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = EditoraSurface,
+        border = BorderStroke(1.dp, EditoraBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            val subSteps = listOf(
+                Triple(1, firstLabel, firstDone),
+                Triple(2, secondLabel, secondDone)
+            )
+            subSteps.forEach { (sub, label, done) ->
+                val isActive = activeSubStep == sub
+                val bg = if (isActive) EditoraAccent.copy(alpha = 0.16f) else Color.Transparent
+                val fg = when {
+                    isActive -> EditoraAccentCyan
+                    done -> EditoraSuccessGreen
+                    else -> EditoraTextMuted
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 34.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(bg)
+                        .testTag("${testTagPrefix}_$sub")
+                        .clickable(role = Role.Tab) { onSelectSubStep(sub) }
+                        .padding(horizontal = 6.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = fg,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
