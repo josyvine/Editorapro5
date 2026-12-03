@@ -110,9 +110,14 @@ class SmartSegmenter(
     private data class CustomEncoderSpec(
         val imageInputName: String,
         val imageInputType: OnnxJavaType,
+        val imageRank: Int,
+        val isDynamicSpatial: Boolean,
         val isNchw: Boolean,
         val inputW: Int,
         val inputH: Int,
+        val origSizeInputName: String?,
+        val origSizeInputType: OnnxJavaType?,
+        val origSizeRank: Int,
         val outputNames: List<String>
     )
 
@@ -703,6 +708,18 @@ class SmartSegmenter(
         val errorMsg: String? = null
     )
 
+    private fun describeSessionSignature(name: String, session: OrtSession): String {
+        val ins = session.inputInfo.entries.joinToString(", ") { (k, v) ->
+            val ti = v.info as? TensorInfo
+            "$k:${ti?.shape?.contentToString() ?: "?"}"
+        }
+        val outs = session.outputInfo.entries.joinToString(", ") { (k, v) ->
+            val ti = v.info as? TensorInfo
+            "$k:${ti?.shape?.contentToString() ?: "?"}"
+        }
+        return "$name[in=($ins), out=($outs)]"
+    }
+
     private fun inspectEncoderDecoderPair(
         s1: OrtSession,
         path1: String,
@@ -725,33 +742,83 @@ class SmartSegmenter(
                 return PairInspectionResult(path2, path1, enc2, dec1, map, null)
             }
         }
+
+        val sig1 = describeSessionSignature(File(path1).name, s1)
+        val sig2 = describeSessionSignature(File(path2).name, s2)
         return PairInspectionResult(
-            errorMsg = "Could not match an encoder + decoder ONNX pair (ensure one model takes an RGB image input and the other takes its embeddings + prompt coordinates)."
+            errorMsg = "Could not match encoder + decoder ONNX pair ($sig1 vs $sig2)."
         )
     }
 
     private fun inspectAsEncoder(session: OrtSession): CustomEncoderSpec? {
         val inputs = session.inputInfo
         val outputs = session.outputInfo
-        if (inputs.size != 1 || outputs.isEmpty()) return null
-        val (imgName, node) = inputs.entries.first()
-        val ti = node.info as? TensorInfo ?: return null
+        if (inputs.isEmpty() || outputs.isEmpty()) return null
+
+        // Encoders must NOT require prompt inputs or embedding inputs
+        val hasDecoderInputs = inputs.keys.any { k ->
+            val l = k.lowercase()
+            l in setOf("point_coords", "coords", "points", "point_labels", "labels", "image_embeddings", "image_embed", "mask_input")
+        }
+        if (hasDecoderInputs) return null
+
+        var imageInputName: String? = null
+        var imageInfo: TensorInfo? = null
+        var origSizeName: String? = null
+        var origSizeType: OnnxJavaType? = null
+        var origSizeRank = 1
+
+        for ((name, node) in inputs) {
+            val ti = node.info as? TensorInfo ?: return null
+            val lower = name.lowercase()
+            if (lower in setOf("orig_im_size", "im_size", "original_size", "image_size", "orig_size")) {
+                origSizeName = name
+                origSizeType = ti.type
+                origSizeRank = ti.shape.size
+            } else if ((ti.shape.size == 4 || ti.shape.size == 3) && imageInputName == null) {
+                imageInputName = name
+                imageInfo = ti
+            } else {
+                return null
+            }
+        }
+
+        val imgName = imageInputName ?: return null
+        val ti = imageInfo ?: return null
         if (ti.type != OnnxJavaType.FLOAT && ti.type != OnnxJavaType.FLOAT16 && ti.type != OnnxJavaType.UINT8) return null
+
         val s = ti.shape
-        if (s.size != 4) return null
-        val lower = imgName.lowercase()
-        if (lower.contains("mask") || lower.contains("embed") || lower.contains("point")) return null
-        val isNchw = !(s[3] == 3L && s[1] != 3L)
-        val rawH = if (isNchw) s[2] else s[1]
-        val rawW = if (isNchw) s[3] else s[2]
+        val isNchw: Boolean
+        val rawH: Long
+        val rawW: Long
+        when (s.size) {
+            4 -> {
+                isNchw = !(s[3] == 3L && s[1] != 3L)
+                rawH = if (isNchw) s[2] else s[1]
+                rawW = if (isNchw) s[3] else s[2]
+            }
+            3 -> {
+                isNchw = (s[0] == 3L && s[2] != 3L)
+                rawH = if (isNchw) s[1] else s[0]
+                rawW = if (isNchw) s[2] else s[1]
+            }
+            else -> return null
+        }
+
+        val isDynamicSpatial = (rawH <= 0L || rawW <= 0L)
         val inputH = if (rawH in 16L..2048L) rawH.toInt() else 1024
         val inputW = if (rawW in 16L..2048L) rawW.toInt() else 1024
         return CustomEncoderSpec(
             imageInputName = imgName,
             imageInputType = ti.type,
+            imageRank = s.size,
+            isDynamicSpatial = isDynamicSpatial,
             isNchw = isNchw,
             inputW = inputW,
             inputH = inputH,
+            origSizeInputName = origSizeName,
+            origSizeInputType = origSizeType,
+            origSizeRank = origSizeRank,
             outputNames = outputs.keys.toList()
         )
     }
@@ -784,20 +851,20 @@ class SmartSegmenter(
             val ti = node.info as? TensorInfo ?: return null
             val lower = name.lowercase()
             when {
-                lower in setOf("point_coords", "coords", "points", "input_points") -> {
+                lower in setOf("point_coords", "coords", "points", "input_points", "points_coord") -> {
                     coordsName = name
                     coordsType = ti.type
                 }
-                lower in setOf("point_labels", "labels", "input_labels") -> {
+                lower in setOf("point_labels", "labels", "input_labels", "point_label") -> {
                     labelsName = name
                     labelsType = ti.type
                 }
-                lower in setOf("boxes", "box_coords", "bboxes", "input_boxes") -> {
+                lower in setOf("boxes", "box_coords", "bboxes", "input_boxes", "box") -> {
                     boxesName = name
                     boxesType = ti.type
                     boxesRank = ti.shape.size
                 }
-                lower in setOf("mask_input", "prev_mask", "low_res_mask_input") -> {
+                lower in setOf("mask_input", "prev_mask", "low_res_mask_input", "masks_input") -> {
                     maskInName = name
                     maskInType = ti.type
                     if (ti.shape.size == 4) {
@@ -805,12 +872,12 @@ class SmartSegmenter(
                         maskInW = if (ti.shape[3] in 16L..2048L) ti.shape[3].toInt() else 256
                     }
                 }
-                lower == "has_mask_input" -> {
+                lower in setOf("has_mask_input", "has_mask") -> {
                     hasMaskName = name
                     hasMaskType = ti.type
                     hasMaskRank = ti.shape.size
                 }
-                lower in setOf("orig_im_size", "im_size", "original_size") -> {
+                lower in setOf("orig_im_size", "im_size", "original_size", "image_size", "orig_size") -> {
                     origSizeName = name
                     origSizeType = ti.type
                     origSizeRank = ti.shape.size
@@ -833,16 +900,16 @@ class SmartSegmenter(
             val ti = node.info as? TensorInfo ?: continue
             val shape = ti.shape
             val lower = name.lowercase()
-            if ((shape.size == 2 && shape[1] in 1L..8L && (lower.contains("iou") || lower.contains("score"))) ||
-                (shape.size == 1 && shape[0] in 1L..8L && (lower.contains("iou") || lower.contains("score")))
+            if ((shape.size == 2 && (shape[1] <= 8L) && (lower.contains("iou") || lower.contains("score"))) ||
+                (shape.size == 1 && (shape[0] <= 8L) && (lower.contains("iou") || lower.contains("score")))
             ) {
                 if (scoreOutName == null) scoreOutName = name
             }
 
             val isValidMaskTensor = when (shape.size) {
-                4 -> shape[1] <= 16L
-                3 -> shape[0] <= 16L
-                2 -> shape[0] >= 16L && shape[1] >= 16L
+                4 -> shape[1] <= 16L || shape[3] <= 16L
+                3 -> shape[0] <= 16L || shape[2] <= 16L
+                2 -> (shape[0] >= 16L || shape[0] <= 0L) && (shape[1] >= 16L || shape[1] <= 0L)
                 else -> false
             }
             if (isValidMaskTensor) {
@@ -883,37 +950,80 @@ class SmartSegmenter(
         )
     }
 
+    private fun shapesCompatible(encShape: LongArray, decShape: LongArray): Boolean {
+        if (encShape.size != decShape.size) return false
+        for (i in encShape.indices) {
+            val e = encShape[i]
+            val d = decShape[i]
+            if (e > 0L && d > 0L && e != d) return false
+        }
+        return true
+    }
+
     private fun matchEncoderOutputsToDecoder(
         encoder: OrtSession,
         decoderSpec: CustomDecoderSpec
     ): Map<String, String>? {
-        val encOutputs = encoder.outputInfo.keys.toList()
+        val encOutputInfo = encoder.outputInfo
+        val encOutputs = encOutputInfo.keys.toList()
         val decEmbKeys = decoderSpec.embeddingInputs.keys.toList()
         if (encOutputs.isEmpty() || decEmbKeys.isEmpty()) return null
 
         val result = mutableMapOf<String, String>() // decInputName -> encOutputName
+        val usedEncOutputs = mutableSetOf<String>()
+
+        // Pass 1: Exact, case-insensitive, and common SAM / HQ-SAM / SAM2 alias matching
         for (decName in decEmbKeys) {
             val decLower = decName.lowercase()
-            val exact = encOutputs.firstOrNull { it == decName }
-            val caseInsensitive = exact ?: encOutputs.firstOrNull { it.equals(decName, ignoreCase = true) }
-            val alias = caseInsensitive ?: when {
-                decLower in setOf("image_embeddings", "image_embed", "embeddings", "img_embed") ->
-                    encOutputs.firstOrNull {
-                        val el = it.lowercase()
-                        el in setOf("image_embeddings", "image_embed", "embeddings", "img_embed")
-                    }
-                decLower in setOf("interm_embeddings", "early_embeddings", "interm_embeds") ->
-                    encOutputs.firstOrNull {
-                        val el = it.lowercase()
-                        el in setOf("interm_embeddings", "early_embeddings", "interm_embeds")
-                    }
-                else -> null
+            val matched = encOutputs.firstOrNull { it == decName && it !in usedEncOutputs }
+                ?: encOutputs.firstOrNull { it.equals(decName, ignoreCase = true) && it !in usedEncOutputs }
+                ?: when {
+                    decLower in setOf("image_embeddings", "image_embed", "embeddings", "img_embed", "image_embedding") ->
+                        encOutputs.firstOrNull {
+                            it !in usedEncOutputs && it.lowercase() in setOf(
+                                "image_embeddings", "image_embed", "embeddings", "img_embed", "image_embedding"
+                            )
+                        }
+                    decLower in setOf("interm_embeddings", "early_embeddings", "interm_embeds", "hq_feats", "interm_embedding") ->
+                        encOutputs.firstOrNull {
+                            it !in usedEncOutputs && it.lowercase() in setOf(
+                                "interm_embeddings", "early_embeddings", "interm_embeds", "hq_feats", "interm_embedding"
+                            )
+                        }
+                    else -> null
+                }
+            if (matched != null) {
+                result[decName] = matched
+                usedEncOutputs.add(matched)
             }
-            val fallbackSingle = alias ?: if (encOutputs.size == 1 && decEmbKeys.size == 1) encOutputs[0] else null
-            if (fallbackSingle == null) return null
-            result[decName] = fallbackSingle
         }
-        return result
+
+        // Pass 2: Match remaining embedding inputs by exact tensor rank & dimension compatibility
+        val remainingDec = decEmbKeys.filter { it !in result }
+        if (remainingDec.isNotEmpty()) {
+            for (decName in remainingDec) {
+                val decShape = decoderSpec.embeddingInputs[decName]?.shape ?: continue
+                val shapeMatch = encOutputs.firstOrNull { encName ->
+                    if (encName in usedEncOutputs) return@firstOrNull false
+                    val encShape = (encOutputInfo[encName]?.info as? TensorInfo)?.shape ?: return@firstOrNull false
+                    shapesCompatible(encShape, decShape)
+                }
+                if (shapeMatch != null) {
+                    result[decName] = shapeMatch
+                    usedEncOutputs.add(shapeMatch)
+                }
+            }
+        }
+
+        // Pass 3: 1-to-1 remaining fallback (e.g., anonymous ONNX output names with single remaining tensor)
+        val finalUnmatchedDec = decEmbKeys.filter { it !in result }
+        val finalUnmatchedEnc = encOutputs.filter { it !in usedEncOutputs }
+        if (finalUnmatchedDec.size == 1 && finalUnmatchedEnc.size == 1) {
+            result[finalUnmatchedDec[0]] = finalUnmatchedEnc[0]
+            usedEncOutputs.add(finalUnmatchedEnc[0])
+        }
+
+        return if (result.size == decEmbKeys.size) result else null
     }
 
     private fun inspectCustomGraph(session: OrtSession): Pair<CustomOnnxSpec?, String?> {
@@ -1044,7 +1154,7 @@ class SmartSegmenter(
             val isValidMaskTensor = when (shape.size) {
                 4 -> shape[1] <= 16L
                 3 -> shape[0] <= 16L
-                2 -> shape[0] >= 16L && shape[1] >= 16L
+                2 -> (shape[0] >= 16L || shape[0] <= 0L) && (shape[1] >= 16L || shape[1] <= 0L)
                 else -> false
             }
             if (isValidMaskTensor) {
@@ -1762,12 +1872,22 @@ class SmartSegmenter(
         val env = ortEnv ?: return null
         val encSpec = bundle.encoderSpec
         val decSpec = bundle.decoderSpec
-        val inW = encSpec.inputW
-        val inH = encSpec.inputH
 
-        val scale = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
-        val validW = (workBmp.width * scale).roundToInt().coerceIn(1, inW)
-        val validH = (workBmp.height * scale).roundToInt().coerceIn(1, inH)
+        val isRank3Preprocess = (encSpec.imageRank == 3 && encSpec.isDynamicSpatial)
+        val inW = if (isRank3Preprocess) workBmp.width else encSpec.inputW
+        val inH = if (isRank3Preprocess) workBmp.height else encSpec.inputH
+
+        val scale1024 = 1024f / max(workBmp.width, workBmp.height).coerceAtLeast(1).toFloat()
+        val promptSpaceW = if (isRank3Preprocess) (workBmp.width * scale1024).roundToInt().coerceIn(1, 1024) else {
+            val sc = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
+            (workBmp.width * sc).roundToInt().coerceIn(1, inW)
+        }
+        val promptSpaceH = if (isRank3Preprocess) (workBmp.height * scale1024).roundToInt().coerceIn(1, 1024) else {
+            val sc = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
+            (workBmp.height * sc).roundToInt().coerceIn(1, inH)
+        }
+        val validW = if (isRank3Preprocess) inW else promptSpaceW
+        val validH = if (isRank3Preprocess) inH else promptSpaceH
 
         // 1. Reuse cached encoder output bundle on same frame (e.g., instant Step 3 mask pin tweaks)
         val cachedPair = lastCustomPairEmbedding?.takeIf {
@@ -1778,7 +1898,10 @@ class SmartSegmenter(
         } else {
             val prepBmp: Bitmap
             val shouldRecyclePrep: Boolean
-            if (inW == 1024 && inH == 1024) {
+            if (isRank3Preprocess) {
+                prepBmp = workBmp
+                shouldRecyclePrep = false
+            } else if (inW == 1024 && inH == 1024) {
                 val bmp = samScaled1024Bmp?.takeIf { !it.isRecycled }
                     ?: Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888).also {
                         samScaled1024Bmp = it
@@ -1801,7 +1924,7 @@ class SmartSegmenter(
             }
 
             val plane = inW * inH
-            val pixels = if (inW == 1024 && inH == 1024) {
+            val pixels = if (!isRank3Preprocess && inW == 1024 && inH == 1024) {
                 samPixels1024 ?: IntArray(plane).also { samPixels1024 = it }
             } else {
                 IntArray(plane)
@@ -1817,11 +1940,22 @@ class SmartSegmenter(
                 validW = validW,
                 validH = validH,
                 isNchw = encSpec.isNchw,
-                type = encSpec.imageInputType
+                type = encSpec.imageInputType,
+                rank = encSpec.imageRank,
+                raw255Float = isRank3Preprocess
             )
+            val encCreated = mutableListOf<OnnxTensor>(imgTensor)
+            val encInputs = mutableMapOf<String, OnnxTensor>(encSpec.imageInputName to imgTensor)
+            if (encSpec.origSizeInputName != null && encSpec.origSizeInputType != null) {
+                val sizeShape = if (encSpec.origSizeRank == 2) longArrayOf(1, 2) else longArrayOf(2)
+                val sTensor = createNumericTensor(env, floatArrayOf(outH.toFloat(), outW.toFloat()), sizeShape, encSpec.origSizeInputType)
+                encInputs[encSpec.origSizeInputName] = sTensor
+                encCreated.add(sTensor)
+            }
+
             val collected = mutableMapOf<String, Pair<FloatArray, LongArray>>()
             try {
-                bundle.encoderSession.run(mapOf(encSpec.imageInputName to imgTensor)).use { encRes ->
+                bundle.encoderSession.run(encInputs).use { encRes ->
                     for (entry in encRes) {
                         val outName = entry.key
                         val t = entry.value as? OnnxTensor ?: continue
@@ -1830,7 +1964,7 @@ class SmartSegmenter(
                     }
                 }
             } finally {
-                runCatching { imgTensor.close() }
+                encCreated.forEach { runCatching { it.close() } }
             }
             if (collected.isEmpty()) return null
             lastCustomPairEmbedding = CachedCustomPairEmbedding(frameHash, modelSig, collected)
@@ -1844,7 +1978,7 @@ class SmartSegmenter(
             for ((decName, ti) in decSpec.embeddingInputs) {
                 val encOutName = bundle.encoderToDecoderMap[decName] ?: continue
                 val (arr, shape) = encOutputs[encOutName] ?: return null
-                val tensor = createFloatLikeTensor(env, arr, shape, ti.type)
+                val tensor = createNumericTensor(env, arr, shape, ti.type)
                 decInputs[decName] = tensor
                 createdTensors.add(tensor)
             }
@@ -1854,25 +1988,25 @@ class SmartSegmenter(
             if (decSpec.boxesInputName == null) {
                 for (box in finalPrompts.boxes) {
                     if (box.size >= 4) {
-                        coordsList.add(box[0].coerceIn(0f, 1f) * validW.toFloat())
-                        coordsList.add(box[1].coerceIn(0f, 1f) * validH.toFloat())
+                        coordsList.add(box[0].coerceIn(0f, 1f) * promptSpaceW.toFloat())
+                        coordsList.add(box[1].coerceIn(0f, 1f) * promptSpaceH.toFloat())
                         labelsList.add(2.0f)
-                        coordsList.add((box[0] + box[2]).coerceIn(0f, 1f) * validW.toFloat())
-                        coordsList.add((box[1] + box[3]).coerceIn(0f, 1f) * validH.toFloat())
+                        coordsList.add((box[0] + box[2]).coerceIn(0f, 1f) * promptSpaceW.toFloat())
+                        coordsList.add((box[1] + box[3]).coerceIn(0f, 1f) * promptSpaceH.toFloat())
                         labelsList.add(3.0f)
                     }
                 }
             }
             for (pt in finalPrompts.points) {
-                coordsList.add(pt.x.coerceIn(0f, 1f) * validW.toFloat())
-                coordsList.add(pt.y.coerceIn(0f, 1f) * validH.toFloat())
+                coordsList.add(pt.x.coerceIn(0f, 1f) * promptSpaceW.toFloat())
+                coordsList.add(pt.y.coerceIn(0f, 1f) * promptSpaceH.toFloat())
                 labelsList.add(pt.label.toFloat())
             }
             if (decSpec.boxesInputName == null && finalPrompts.boxes.isEmpty() && finalPrompts.points.isNotEmpty()) {
                 coordsList.add(0f); coordsList.add(0f); labelsList.add(-1f)
             }
             if (labelsList.isEmpty()) {
-                coordsList.add(validW * 0.5f); coordsList.add(validH * 0.5f); labelsList.add(1f)
+                coordsList.add(promptSpaceW * 0.5f); coordsList.add(promptSpaceH * 0.5f); labelsList.add(1f)
             }
 
             val numPts = labelsList.size.coerceAtLeast(1)
@@ -1890,13 +2024,13 @@ class SmartSegmenter(
                 val boxVals = if (finalPrompts.boxes.isNotEmpty() && finalPrompts.boxes[0].size >= 4) {
                     val b = finalPrompts.boxes[0]
                     floatArrayOf(
-                        b[0].coerceIn(0f, 1f) * validW.toFloat(),
-                        b[1].coerceIn(0f, 1f) * validH.toFloat(),
-                        (b[0] + b[2]).coerceIn(0f, 1f) * validW.toFloat(),
-                        (b[1] + b[3]).coerceIn(0f, 1f) * validH.toFloat()
+                        b[0].coerceIn(0f, 1f) * promptSpaceW.toFloat(),
+                        b[1].coerceIn(0f, 1f) * promptSpaceH.toFloat(),
+                        (b[0] + b[2]).coerceIn(0f, 1f) * promptSpaceW.toFloat(),
+                        (b[1] + b[3]).coerceIn(0f, 1f) * promptSpaceH.toFloat()
                     )
                 } else {
-                    floatArrayOf(0f, 0f, validW.toFloat(), validH.toFloat())
+                    floatArrayOf(0f, 0f, promptSpaceW.toFloat(), promptSpaceH.toFloat())
                 }
                 val bShape = if (decSpec.boxesRank == 2) longArrayOf(1, 4) else longArrayOf(1, 1, 4)
                 val t = createFloatLikeTensor(env, boxVals, bShape, decSpec.boxesInputType)
@@ -1952,16 +2086,18 @@ class SmartSegmenter(
                 createdTensors.add(sTensor)
             }
 
+            val refGridW = if (isRank3Preprocess) 1024 else inW
+            val refGridH = if (isRank3Preprocess) 1024 else inH
             bundle.decoderSession.run(decInputs).use { decRes ->
                 return extractMaskFromOrtResults(
                     results = decRes,
                     maskOutputName = decSpec.maskOutputName,
                     scoreOutputName = decSpec.scoreOutputName,
                     finalPrompts = finalPrompts,
-                    validW = validW,
-                    validH = validH,
-                    inW = inW,
-                    inH = inH,
+                    validW = promptSpaceW,
+                    validH = promptSpaceH,
+                    inW = refGridW,
+                    inH = refGridH,
                     outW = outW,
                     outH = outH,
                     useAspectPadding = true,
@@ -2044,7 +2180,9 @@ class SmartSegmenter(
                 validW = validW,
                 validH = validH,
                 isNchw = spec.isNchw,
-                type = spec.imageInputType
+                type = spec.imageInputType,
+                rank = 4,
+                raw255Float = false
             )
             inputs[spec.imageInputName] = imgTensor
             createdTensors.add(imgTensor)
@@ -2232,9 +2370,15 @@ class SmartSegmenter(
         val mw: Int
         when (outShape.size) {
             4 -> {
-                numMasks = outShape[1].toInt().coerceAtLeast(1)
-                mh = outShape[2].toInt().coerceAtLeast(1)
-                mw = outShape[3].toInt().coerceAtLeast(1)
+                if (outShape[3] <= 16L && outShape[1] > 16L) {
+                    numMasks = outShape[3].toInt().coerceAtLeast(1)
+                    mh = outShape[1].toInt().coerceAtLeast(1)
+                    mw = outShape[2].toInt().coerceAtLeast(1)
+                } else {
+                    numMasks = outShape[1].toInt().coerceAtLeast(1)
+                    mh = outShape[2].toInt().coerceAtLeast(1)
+                    mw = outShape[3].toInt().coerceAtLeast(1)
+                }
             }
             3 -> {
                 numMasks = outShape[0].toInt().coerceAtLeast(1)
@@ -2336,13 +2480,15 @@ class SmartSegmenter(
         validW: Int,
         validH: Int,
         isNchw: Boolean,
-        type: OnnxJavaType
+        type: OnnxJavaType,
+        rank: Int = 4,
+        raw255Float: Boolean = false
     ): OnnxTensor {
         val plane = inW * inH
-        val shape = if (isNchw) {
-            longArrayOf(1, 3, inH.toLong(), inW.toLong())
+        val shape = if (rank == 3) {
+            if (isNchw) longArrayOf(3, inH.toLong(), inW.toLong()) else longArrayOf(inH.toLong(), inW.toLong(), 3)
         } else {
-            longArrayOf(1, inH.toLong(), inW.toLong(), 3)
+            if (isNchw) longArrayOf(1, 3, inH.toLong(), inW.toLong()) else longArrayOf(1, inH.toLong(), inW.toLong(), 3)
         }
 
         if (type == OnnxJavaType.UINT8) {
@@ -2385,15 +2531,18 @@ class SmartSegmenter(
             return OnnxTensor.createTensor(env, bb, shape, OnnxJavaType.UINT8)
         }
 
-        val floatData = if (isNchw && inW == 1024 && inH == 1024 && type == OnnxJavaType.FLOAT) {
+        val floatData = if (rank == 4 && !raw255Float && isNchw && inW == 1024 && inH == 1024 && type == OnnxJavaType.FLOAT) {
             samTensorData1024 ?: FloatArray(3 * plane).also { samTensorData1024 = it }
         } else {
             FloatArray(3 * plane)
         }
 
-        val invR = 1f / 58.395f
-        val invG = 1f / 57.12f
-        val invB = 1f / 57.375f
+        val invR = if (raw255Float) 1f else (1f / 58.395f)
+        val invG = if (raw255Float) 1f else (1f / 57.12f)
+        val invB = if (raw255Float) 1f else (1f / 57.375f)
+        val meanR = if (raw255Float) 0f else 123.675f
+        val meanG = if (raw255Float) 0f else 116.28f
+        val meanB = if (raw255Float) 0f else 103.53f
 
         if (isNchw) {
             for (py in 0 until inH) {
@@ -2417,9 +2566,9 @@ class SmartSegmenter(
                             val r = ((px shr 16) and 0xFF).toFloat()
                             val g = ((px shr 8) and 0xFF).toFloat()
                             val b = (px and 0xFF).toFloat()
-                            floatData[i] = (r - 123.675f) * invR
-                            floatData[plane + i] = (g - 116.28f) * invG
-                            floatData[2 * plane + i] = (b - 103.53f) * invB
+                            floatData[i] = (r - meanR) * invR
+                            floatData[plane + i] = (g - meanG) * invG
+                            floatData[2 * plane + i] = (b - meanB) * invB
                         }
                     }
                 }
@@ -2440,9 +2589,9 @@ class SmartSegmenter(
                         val r = ((px shr 16) and 0xFF).toFloat()
                         val g = ((px shr 8) and 0xFF).toFloat()
                         val b = (px and 0xFF).toFloat()
-                        floatData[base] = (r - 123.675f) * invR
-                        floatData[base + 1] = (g - 116.28f) * invG
-                        floatData[base + 2] = (b - 103.53f) * invB
+                        floatData[base] = (r - meanR) * invR
+                        floatData[base + 1] = (g - meanG) * invG
+                        floatData[base + 2] = (b - meanB) * invB
                     }
                 }
             }
