@@ -44,9 +44,12 @@ data class AppState(
 
     // Provider & Settings
     val settingsSubPage: Int = 1,
+    val settingsModelsSubPage: Int = 1,
+    val settingsPricingSubPage: Int = 1,
     val apiProvider: ProviderMode = ProviderMode.VERTEX_AI,
     val thinkingLevel: ThinkingLevel = ThinkingLevel.DEFAULT,
     val apiKeys: List<ApiKeyEntry> = emptyList(),
+    val isApiKeysExpanded: Boolean = true,
     val cycleIdx: Int = 0,
     val models: List<GeminiModelInfo> = emptyList(),
     val selectedModel: String = "",
@@ -152,6 +155,9 @@ data class AppState(
 
     // Persisted Crash Report
     val persistedCrashReport: PersistedCrashReport? = null,
+
+    // Help Screen
+    val isHelpGuideOpen: Boolean = false,
 
     // Contact Us
     val isSendingContact: Boolean = false,
