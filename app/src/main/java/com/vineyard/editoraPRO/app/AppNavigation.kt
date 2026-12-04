@@ -221,7 +221,9 @@ fun AppNavigation(
                                 onSelectSettingsModelsSubPage = viewModel::setSettingsModelsSubPage,
                                 onSelectSettingsPricingSubPage = viewModel::setSettingsPricingSubPage,
                                 onNavigateSettingsPrevious = viewModel::navigateSettingsPrevious,
-                                onToggleApiKeysExpanded = viewModel::toggleApiKeysExpanded
+                                onToggleApiKeysExpanded = viewModel::toggleApiKeysExpanded,
+                                onUpdateCustomSlotProfile = viewModel::updateCustomSlotProfile,
+                                onTestCustomModel = viewModel::testCustomModel
                             )
                             MainTab.HELP -> HelpScreen(
                                 isSendingContact = state.isSendingContact,
