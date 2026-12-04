@@ -6,6 +6,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
+import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
 import com.vineyard.editoraPRO.app.data.model.GeminiModelInfo
 import com.vineyard.editoraPRO.app.data.model.ModelPricingRule
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
@@ -95,6 +96,16 @@ class PreferencesManager(context: Context) {
     fun getCustomVideoModelPath(): String =
         getCustomModelPath(CustomVisionModelType.VIDEO_TRACKING)
 
+    fun getCustomSlotProfile(type: CustomVisionModelType): CustomVisionSlotProfile {
+        val raw = prefs.getString(customSlotProfileKey(type), null) ?: return CustomVisionSlotProfile()
+        return runCatching { json.decodeFromString<CustomVisionSlotProfile>(raw) }
+            .getOrDefault(CustomVisionSlotProfile())
+    }
+
+    fun saveCustomSlotProfile(type: CustomVisionModelType, profile: CustomVisionSlotProfile) {
+        prefs.edit().putString(customSlotProfileKey(type), json.encodeToString(profile)).apply()
+    }
+
     fun saveCustomModel(
         type: CustomVisionModelType,
         path: String,
@@ -117,6 +128,7 @@ class PreferencesManager(context: Context) {
             .remove(customModelPathKey(type))
             .remove(customModelDecoderPathKey(type))
             .remove(customModelNameKey(type))
+            .remove(customSlotProfileKey(type))
             .apply()
     }
 
@@ -202,6 +214,9 @@ class PreferencesManager(context: Context) {
     private fun customModelNameKey(type: CustomVisionModelType) =
         if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_MODEL_NAME else KEY_CUSTOM_VIDEO_MODEL_NAME
 
+    private fun customSlotProfileKey(type: CustomVisionModelType) =
+        if (type == CustomVisionModelType.PHOTO_DETAIL) KEY_CUSTOM_PHOTO_SLOT_PROFILE else KEY_CUSTOM_VIDEO_SLOT_PROFILE
+
     private fun apiKeysKey(mode: ProviderMode) =
         if (mode == ProviderMode.AI_STUDIO) "avd_aistudio_api_keys_v1" else "avd_api_keys_v1"
 
@@ -230,8 +245,10 @@ class PreferencesManager(context: Context) {
         private const val KEY_CUSTOM_PHOTO_MODEL_PATH = "avd_custom_photo_model_path_v1"
         private const val KEY_CUSTOM_PHOTO_MODEL_DECODER_PATH = "avd_custom_photo_model_decoder_path_v1"
         private const val KEY_CUSTOM_PHOTO_MODEL_NAME = "avd_custom_photo_model_name_v1"
+        private const val KEY_CUSTOM_PHOTO_SLOT_PROFILE = "avd_custom_photo_slot_profile_v1"
         private const val KEY_CUSTOM_VIDEO_MODEL_PATH = "avd_custom_video_model_path_v1"
         private const val KEY_CUSTOM_VIDEO_MODEL_DECODER_PATH = "avd_custom_video_model_decoder_path_v1"
         private const val KEY_CUSTOM_VIDEO_MODEL_NAME = "avd_custom_video_model_name_v1"
+        private const val KEY_CUSTOM_VIDEO_SLOT_PROFILE = "avd_custom_video_slot_profile_v1"
     }
 }
