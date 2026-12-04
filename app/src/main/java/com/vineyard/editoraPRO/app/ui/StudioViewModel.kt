@@ -1705,6 +1705,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 var visibleFrames = 0
                 var flatDetail = ""
                 for ((idx, tt) in probeTimes.withIndex()) {
+                    ensureActive()
                     val bmp = services.quickJsRunner.renderFrame(canvasW, canvasH, tt, durationSec)
                     val stats: FramePixelStats = FrameExtractor.measureFrameStats(bmp)
                     val hasPixels = stats.nonBlackPct >= 1 && stats.flatPct < 96
