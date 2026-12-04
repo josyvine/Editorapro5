@@ -62,6 +62,9 @@ data class AppState(
     val customVideoModelInfo: CustomVisionModelInfo? = null,
     val isImportingCustomModel: Boolean = false,
     val customModelStatusText: String = "",
+    val isTestingCustomModel: Boolean = false,
+    val customTestPreviewBitmap: Bitmap? = null,
+    val customTestResultText: String = "",
 
     // Step 1: Reference
     val refSourceType: ReferenceSourceType = ReferenceSourceType.NONE,
