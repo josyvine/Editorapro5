@@ -1303,7 +1303,15 @@ class QuickJsRunner(
                 tSec = currentRenderTSec,
                 isImage = isImageSource
             )
-            val cutout = smartSegmenter.applyMaskToCutout(bmp, mask, feather, hardEdge, threshold)
+            val isDirectMatte = smartSegmenter.isDirectMattingSlot(isImageSource)
+            val cutout = smartSegmenter.applyMaskToCutout(
+                source = bmp,
+                mask = mask,
+                feather = feather,
+                hardEdge = hardEdge,
+                threshold = threshold,
+                preserveSoftAlpha = isDirectMatte
+            )
             val handle = nextCutoutHandle("__seg_sam", safeW, safeH)
             c2d.putBitmapAsSurface(handle, cutout)
             surfaceIsImage[handle] = isImageSource
@@ -1354,9 +1362,30 @@ class QuickJsRunner(
 
     private fun parsePromptOpts(raw: Any?): SamPromptOptions {
         val map = raw as? Map<*, *> ?: return SamPromptOptions()
-        val boxes = (map["boxes"] as? List<*>)?.mapNotNull { b ->
-            (b as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() }?.takeIf { it.size >= 4 }
+        val rawBoxes = map["boxes"] as? List<*>
+        val boxes = rawBoxes?.mapNotNull { b ->
+            when (b) {
+                is List<*> -> {
+                    b.mapNotNull { (it as? Number)?.toFloat() }.takeIf { it.size >= 4 }
+                }
+                is Map<*, *> -> {
+                    val innerBox = (b["box"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() }
+                    if (innerBox != null && innerBox.size >= 4) {
+                        innerBox
+                    } else {
+                        val x = (b["x"] as? Number)?.toFloat()
+                        val y = (b["y"] as? Number)?.toFloat()
+                        val w = (b["width"] as? Number)?.toFloat() ?: (b["w"] as? Number)?.toFloat()
+                        val h = (b["height"] as? Number)?.toFloat() ?: (b["h"] as? Number)?.toFloat()
+                        if (x != null && y != null && w != null && h != null) {
+                            listOf(x, y, w, h)
+                        } else null
+                    }
+                }
+                else -> null
+            }
         } ?: emptyList()
+
         val points = (map["points"] as? List<*>)?.mapNotNull { p ->
             val pm = p as? Map<*, *> ?: return@mapNotNull null
             val px = (pm["x"] as? Number)?.toFloat() ?: return@mapNotNull null
