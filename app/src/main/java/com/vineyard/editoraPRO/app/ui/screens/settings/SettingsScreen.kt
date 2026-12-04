@@ -1,5 +1,6 @@
 package com.vineyard.editoraPRO.app.ui.screens.settings
 
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +12,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -51,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -60,8 +64,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
 import com.vineyard.editoraPRO.app.data.model.AppState
+import com.vineyard.editoraPRO.app.data.model.CustomActivationMode
+import com.vineyard.editoraPRO.app.data.model.CustomInputSizeCap
+import com.vineyard.editoraPRO.app.data.model.CustomNormPreset
+import com.vineyard.editoraPRO.app.data.model.CustomOutputHeadMode
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelInfo
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
+import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
@@ -110,6 +119,8 @@ fun SettingsScreen(
     onSelectSettingsPricingSubPage: (Int) -> Unit = {},
     onNavigateSettingsPrevious: () -> Unit = {},
     onToggleApiKeysExpanded: () -> Unit = {},
+    onUpdateCustomSlotProfile: (CustomVisionModelType, CustomVisionSlotProfile) -> Unit = { _, _ -> },
+    onTestCustomModel: (CustomVisionModelType) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var apiKeyInput by remember { mutableStateOf("") }
@@ -607,10 +618,15 @@ fun SettingsScreen(
                         videoInfo = state.customVideoModelInfo,
                         isImporting = state.isImportingCustomModel,
                         statusText = state.customModelStatusText,
+                        isTesting = state.isTestingCustomModel,
+                        testPreview = state.customTestPreviewBitmap,
+                        testResultText = state.customTestResultText,
                         onPickPhotoModel = { photoModelPicker.launch(pickerMimeTypes) },
                         onRemovePhotoModel = { onRemoveCustomModel(CustomVisionModelType.PHOTO_DETAIL) },
                         onPickVideoModel = { videoModelPicker.launch(pickerMimeTypes) },
-                        onRemoveVideoModel = { onRemoveCustomModel(CustomVisionModelType.VIDEO_TRACKING) }
+                        onRemoveVideoModel = { onRemoveCustomModel(CustomVisionModelType.VIDEO_TRACKING) },
+                        onUpdateSlotProfile = onUpdateCustomSlotProfile,
+                        onTestModel = onTestCustomModel
                     )
 
                     Row(
@@ -659,10 +675,15 @@ private fun CustomVisionModelsSection(
     videoInfo: CustomVisionModelInfo?,
     isImporting: Boolean,
     statusText: String,
+    isTesting: Boolean,
+    testPreview: Bitmap?,
+    testResultText: String,
     onPickPhotoModel: () -> Unit,
     onRemovePhotoModel: () -> Unit,
     onPickVideoModel: () -> Unit,
-    onRemoveVideoModel: () -> Unit
+    onRemoveVideoModel: () -> Unit,
+    onUpdateSlotProfile: (CustomVisionModelType, CustomVisionSlotProfile) -> Unit,
+    onTestModel: (CustomVisionModelType) -> Unit
 ) {
     val activeSlots = listOf(photoInfo, videoInfo).count { it != null && it.filePath.isNotBlank() }
 
@@ -675,7 +696,7 @@ private fun CustomVisionModelsSection(
             pillTag = "custom_vision_badge"
         )
         Text(
-            text = "Import optional .onnx or .zip (encoder+decoder) models from storage into app sandbox without bloating the APK. Only one slot memory-maps on demand (0 MB RAM when dormant), with automatic EdgeSAM → MediaPipe fallback.",
+            text = "Import optional .onnx or .zip (encoder+decoder) models into app sandbox without bloating the APK. Memory-maps on demand (0 MB RAM when dormant), with automatic EdgeSAM → MediaPipe fallback.",
             color = EditoraTextMuted,
             fontSize = 12.sp,
             lineHeight = 16.sp
@@ -709,43 +730,63 @@ private fun CustomVisionModelsSection(
         }
 
         CustomModelSlotCard(
-            title = "Slot 1 • Photo Detail Cutout",
-            subtitle = "Light HQ-SAM / HQ-SAM (.onnx or .zip) — fine hair flyaways, jewelry, lace & fabric folds on still photos.",
+            type = CustomVisionModelType.PHOTO_DETAIL,
+            title = "Slot 1 • Universal Photo Cutout",
+            subtitle = "Universal 1-Stage Matte (BiRefNet-Lite, RMBG-1.4/2.0, IS-Net, U2-Net, MODNet, InSPyReNet) OR 2-Part SAM (SAM 2.1, HQ-SAM, EdgeSAM).",
             info = photoInfo,
             isImporting = isImporting,
+            isTesting = isTesting,
+            testPreview = testPreview,
+            testResultText = testResultText,
             importButtonTag = "custom_photo_import_btn",
             removeButtonTag = "custom_photo_remove_btn",
             onImport = onPickPhotoModel,
-            onRemove = onRemovePhotoModel
+            onRemove = onRemovePhotoModel,
+            onUpdateProfile = { prof -> onUpdateSlotProfile(CustomVisionModelType.PHOTO_DETAIL, prof) },
+            onTest = { onTestModel(CustomVisionModelType.PHOTO_DETAIL) }
         )
 
         CustomModelSlotCard(
+            type = CustomVisionModelType.VIDEO_TRACKING,
             title = "Slot 2 • Video Motion Tracking",
             subtitle = "SAM 2.1 Tiny (.onnx or .zip) — high-res temporal tracking to reduce subject drift & boundary jitter on videos.",
             info = videoInfo,
             isImporting = isImporting,
+            isTesting = false,
+            testPreview = null,
+            testResultText = "",
             importButtonTag = "custom_video_import_btn",
             removeButtonTag = "custom_video_remove_btn",
             onImport = onPickVideoModel,
-            onRemove = onRemoveVideoModel
+            onRemove = onRemoveVideoModel,
+            onUpdateProfile = { prof -> onUpdateSlotProfile(CustomVisionModelType.VIDEO_TRACKING, prof) },
+            onTest = { onTestModel(CustomVisionModelType.VIDEO_TRACKING) }
         )
     }
 }
 
 @Composable
 private fun CustomModelSlotCard(
+    type: CustomVisionModelType,
     title: String,
     subtitle: String,
     info: CustomVisionModelInfo?,
     isImporting: Boolean,
+    isTesting: Boolean,
+    testPreview: Bitmap?,
+    testResultText: String,
     importButtonTag: String,
     removeButtonTag: String,
     onImport: () -> Unit,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    onUpdateProfile: (CustomVisionSlotProfile) -> Unit,
+    onTest: () -> Unit
 ) {
     val hasModel = info != null && info.filePath.isNotBlank()
     val isPair = !info?.decoderFilePath.isNullOrBlank()
     val hasError = !info?.errorMsg.isNullOrBlank()
+    var isCalibExpanded by remember(info?.filePath) { mutableStateOf(false) }
+
     val pillText = when {
         hasError && !hasModel -> "Invalid"
         hasModel && info?.isLoaded == true -> "Active in RAM"
@@ -807,26 +848,212 @@ private fun CustomModelSlotCard(
                     color = EditoraTerminalBg,
                     border = BorderStroke(1.dp, EditoraBorder)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 9.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = info.fileName,
+                                style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                                color = EditoraTextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${if (isPair) "2-Part • " else ""}${"%.1f".format(info.fileSizeMb)} MB",
+                                style = EditoraMonoStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
+                                color = EditoraSuccessGreen
+                            )
+                        }
+                        if (info.profile.detectedSummary.isNotBlank()) {
+                            Text(
+                                text = info.profile.detectedSummary,
+                                style = EditoraMonoStyle.copy(fontSize = 10.sp),
+                                color = EditoraAccentCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Calibration & Options Dropdown Expander
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { isCalibExpanded = !isCalibExpanded }
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = info.fileName,
-                            style = EditoraMonoStyle.copy(fontSize = 11.sp),
-                            color = EditoraTextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                        Icon(
+                            imageVector = Icons.Outlined.Tune,
+                            contentDescription = "Calibration",
+                            tint = EditoraAccentCyan,
+                            modifier = Modifier.size(14.dp)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "${if (isPair) "2-Part • " else ""}${"%.1f".format(info.fileSizeMb)} MB",
-                            style = EditoraMonoStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
-                            color = EditoraSuccessGreen
+                            text = if (isCalibExpanded) "Hide Calibration & Overrides" else "Calibration & Overrides (Norm / Size / Head)",
+                            color = EditoraAccentCyan,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Icon(
+                        imageVector = if (isCalibExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                        contentDescription = "Toggle",
+                        tint = EditoraAccentCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                AnimatedVisibility(visible = isCalibExpanded) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(text = "Normalization", color = EditoraTextMuted, fontSize = 10.5.sp)
+                                EditoraDropdown(
+                                    selectedLabel = info.profile.normPreset.label,
+                                    options = CustomNormPreset.entries.map { it to it.label },
+                                    onSelect = { onUpdateProfile(info.profile.copy(normPreset = it)) },
+                                    testTag = "norm_preset_select"
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(text = "Input Resolution", color = EditoraTextMuted, fontSize = 10.5.sp)
+                                EditoraDropdown(
+                                    selectedLabel = info.profile.inputSizeCap.label,
+                                    options = CustomInputSizeCap.entries.map { it to it.label },
+                                    onSelect = { onUpdateProfile(info.profile.copy(inputSizeCap = it)) },
+                                    testTag = "input_size_select"
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(text = "Output Head", color = EditoraTextMuted, fontSize = 10.5.sp)
+                                EditoraDropdown(
+                                    selectedLabel = info.profile.outputHeadMode.label,
+                                    options = CustomOutputHeadMode.entries.map { it to it.label },
+                                    onSelect = { onUpdateProfile(info.profile.copy(outputHeadMode = it)) },
+                                    testTag = "output_head_select"
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(text = "Activation", color = EditoraTextMuted, fontSize = 10.5.sp)
+                                EditoraDropdown(
+                                    selectedLabel = info.profile.activationMode.label,
+                                    options = CustomActivationMode.entries.map { it to it.label },
+                                    onSelect = { onUpdateProfile(info.profile.copy(activationMode = it)) },
+                                    testTag = "activation_select"
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Invert Output Mask",
+                                color = EditoraTextPrimary,
+                                fontSize = 11.5.sp
+                            )
+                            Switch(
+                                checked = info.profile.invertMask,
+                                onCheckedChange = { onUpdateProfile(info.profile.copy(invertMask = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = EditoraBg,
+                                    checkedTrackColor = EditoraAccentCyan
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // 1-Tap Cutout Verification Preview Section
+                if (type == CustomVisionModelType.PHOTO_DETAIL) {
+                    EditoraButton(
+                        text = if (isTesting) "Testing Cutout..." else "Test Cutout On Sample",
+                        onClick = onTest,
+                        enabled = !isImporting && !isTesting,
+                        tone = EditoraButtonTone.SECONDARY,
+                        testTag = "test_custom_model_btn",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (testPreview != null) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            color = EditoraTerminalBg,
+                            border = BorderStroke(1.dp, EditoraAccentCyan.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Image(
+                                    bitmap = testPreview.asImageBitmap(),
+                                    contentDescription = "Cutout test preview",
+                                    modifier = Modifier
+                                        .size(68.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.rgb(18, 2, 6))
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Cutout Test Output",
+                                        color = EditoraTextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = testResultText,
+                                        style = EditoraMonoStyle.copy(fontSize = 10.sp),
+                                        color = EditoraSuccessGreen,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    } else if (testResultText.isNotBlank()) {
+                        Text(
+                            text = testResultText,
+                            style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                            color = if (testResultText.contains("failed", ignoreCase = true) || testResultText.contains("error", ignoreCase = true)) EditoraDangerText else EditoraAccentCyan
                         )
                     }
                 }
@@ -848,7 +1075,7 @@ private fun CustomModelSlotCard(
                 EditoraButton(
                     text = if (hasModel) "Replace .onnx / .zip" else "Import .onnx / .zip",
                     onClick = onImport,
-                    enabled = !isImporting,
+                    enabled = !isImporting && !isTesting,
                     tone = EditoraButtonTone.PRIMARY,
                     testTag = importButtonTag,
                     modifier = Modifier.weight(1f)
@@ -857,7 +1084,7 @@ private fun CustomModelSlotCard(
                     EditoraButton(
                         text = "Remove",
                         onClick = onRemove,
-                        enabled = !isImporting,
+                        enabled = !isImporting && !isTesting,
                         tone = EditoraButtonTone.DANGER,
                         testTag = removeButtonTag,
                         modifier = Modifier.weight(1f)
