@@ -12,5 +12,6 @@ data class CustomVisionModelInfo(
     val decoderFilePath: String? = null,
     val fileSizeMb: Float,
     val isLoaded: Boolean = false,
-    val errorMsg: String? = null
+    val errorMsg: String? = null,
+    val profile: CustomVisionSlotProfile = CustomVisionSlotProfile()
 )
