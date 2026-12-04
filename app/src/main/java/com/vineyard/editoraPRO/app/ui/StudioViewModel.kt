@@ -1,7 +1,15 @@
 package com.vineyard.editoraPRO.app.ui
 
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -17,6 +25,7 @@ import com.vineyard.editoraPRO.app.data.model.ClipAsset
 import com.vineyard.editoraPRO.app.data.model.ClipTrackingReport
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelInfo
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
+import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
 import com.vineyard.editoraPRO.app.data.model.GeminiPart
 import com.vineyard.editoraPRO.app.data.model.MainTab
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
@@ -467,7 +476,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(maxCanvasEdge = safe) }
     }
 
-    // ---- Custom Vision Models (Dual On-Demand ONNX / ZIP Slots) ----
+    // ---- Custom Vision Models (Universal Slot 1 & Video Slot 2) ----
 
     fun importCustomModel(uri: Uri, type: CustomVisionModelType) {
         val cur = _uiState.value
@@ -475,8 +484,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             showToast("A custom model import is already in progress.")
             return
         }
-        if (cur.isExporting || cur.isBuildingPreviewProxy) {
-            showToast("Wait for current render/export to finish before importing a model.")
+        if (cur.isExporting || cur.isBuildingPreviewProxy || cur.isTestingCustomModel) {
+            showToast("Wait for current render/test/export to finish before importing a model.")
             return
         }
 
@@ -521,7 +530,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                         val baseLower = baseName.lowercase(Locale.US)
                                         if (baseName.isNotBlank() &&
                                             !baseName.startsWith(".") &&
-                                            (baseLower.endsWith(".onnx") || baseLower.endsWith(".onnx_data") || baseLower.endsWith(".data"))
+                                            (baseLower.endsWith(".onnx") ||
+                                                baseLower.endsWith(".onnx_data") ||
+                                                baseLower.endsWith(".onnx.data") ||
+                                                baseLower.endsWith(".data"))
                                         ) {
                                             val outFile = File(stagingDir, baseName)
                                             outFile.outputStream().use { output ->
@@ -584,7 +596,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         customModelStatusText = if (stagedOnnxFiles.size == 2) {
                             "Validating $slotLabel encoder + decoder ONNX pair..."
                         } else {
-                            "Validating $slotLabel ONNX graph..."
+                            "Fingerprinting & validating $slotLabel ONNX graph..."
                         }
                     )
                 }
@@ -592,7 +604,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val validation = services.smartSegmenter.validateCustomModelPair(
                     primaryPath = stagedOnnxFiles[0].absolutePath,
                     secondaryPath = stagedOnnxFiles.getOrNull(1)?.absolutePath,
-                    type = type
+                    type = type,
+                    originalFileName = displayName
                 )
                 if (!validation.isValid) {
                     throw IllegalStateException(validation.errorMsg ?: "ONNX graph validation failed.")
@@ -621,9 +634,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val finalEncoder = promoted.first
                 val finalDecoder = promoted.second
                 val sizeMb = promoted.third / (1024f * 1024f)
+                val detectedProfile = validation.detectedProfile
 
                 prefs.saveCustomModel(type, finalEncoder.absolutePath, displayName, finalDecoder?.absolutePath)
-                services.smartSegmenter.setCustomModelPath(type, finalEncoder.absolutePath, finalDecoder?.absolutePath)
+                prefs.saveCustomSlotProfile(type, detectedProfile)
+                services.smartSegmenter.setCustomModelPath(
+                    type = type,
+                    filePath = finalEncoder.absolutePath,
+                    decoderFilePath = finalDecoder?.absolutePath,
+                    profile = detectedProfile
+                )
                 services.quickJsRunner.clearVisionCaches()
 
                 val info = CustomVisionModelInfo(
@@ -633,24 +653,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     decoderFilePath = finalDecoder?.absolutePath,
                     fileSizeMb = sizeMb,
                     isLoaded = false,
-                    errorMsg = null
+                    errorMsg = null,
+                    profile = detectedProfile
                 )
                 val partDesc = if (finalDecoder != null) "2-part pair" else "single ONNX"
+                val availRamMb = queryAvailableRamMb()
+                val ramAdvisory = if (sizeMb > 180f || (availRamMb in 1L..2500L && sizeMb > 120f)) {
+                    " (Large model — INT8/FP16 recommended for ${availRamMb}MB free RAM)"
+                } else {
+                    ""
+                }
+
                 _uiState.update { st ->
                     when (type) {
                         CustomVisionModelType.PHOTO_DETAIL -> st.copy(
                             customPhotoModelInfo = info,
                             isImportingCustomModel = false,
-                            customModelStatusText = "$slotLabel ready ($partDesc, ${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
+                            customModelStatusText = "$slotLabel ready ($partDesc, ${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM).$ramAdvisory",
+                            customTestPreviewBitmap = null,
+                            customTestResultText = ""
                         )
                         CustomVisionModelType.VIDEO_TRACKING -> st.copy(
                             customVideoModelInfo = info,
                             isImportingCustomModel = false,
-                            customModelStatusText = "$slotLabel ready ($partDesc, ${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM)."
+                            customModelStatusText = "$slotLabel ready ($partDesc, ${"%.1f".format(sizeMb)} MB, dormant 0 MB RAM).$ramAdvisory"
                         )
                     }
                 }
-                appendLog("Imported $slotLabel ($partDesc): $displayName (${"%.1f".format(sizeMb)} MB). ${validation.summary}")
+                appendLog("Imported $slotLabel ($partDesc): $displayName (${"%.1f".format(sizeMb)} MB). ${validation.summary}$ramAdvisory")
                 showToast("$slotLabel imported! Ready on demand.")
             } catch (ce: CancellationException) {
                 runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
@@ -701,9 +731,168 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun updateCustomSlotProfile(type: CustomVisionModelType, profile: CustomVisionSlotProfile) {
+        val cur = _uiState.value
+        if (cur.isImportingCustomModel || cur.isExporting || cur.isBuildingPreviewProxy) {
+            showToast("Wait for active import or render to finish first.")
+            return
+        }
+        val currentInfo = when (type) {
+            CustomVisionModelType.PHOTO_DETAIL -> cur.customPhotoModelInfo
+            CustomVisionModelType.VIDEO_TRACKING -> cur.customVideoModelInfo
+        } ?: return
+
+        viewModelScope.launch {
+            prefs.saveCustomSlotProfile(type, profile)
+            services.smartSegmenter.setCustomSlotProfile(type, profile)
+            services.quickJsRunner.clearVisionCaches()
+
+            val updatedInfo = currentInfo.copy(profile = profile)
+            _uiState.update { st ->
+                when (type) {
+                    CustomVisionModelType.PHOTO_DETAIL -> st.copy(
+                        customPhotoModelInfo = updatedInfo,
+                        customModelStatusText = "Updated Slot 1 calibration: norm=${profile.normPreset.label}, size=${profile.inputSizeCap.label}, head=${profile.outputHeadMode.label}, act=${profile.activationMode.label}, invert=${profile.invertMask}"
+                    )
+                    CustomVisionModelType.VIDEO_TRACKING -> st.copy(
+                        customVideoModelInfo = updatedInfo,
+                        customModelStatusText = "Updated Slot 2 calibration."
+                    )
+                }
+            }
+            appendLog("Updated ${customSlotLabel(type)} profile → norm=${profile.normPreset.name}, size=${profile.inputSizeCap.name}, head=${profile.outputHeadMode.name}, act=${profile.activationMode.name}, invert=${profile.invertMask}")
+        }
+    }
+
+    fun testCustomModel(type: CustomVisionModelType = CustomVisionModelType.PHOTO_DETAIL) {
+        val cur = _uiState.value
+        if (cur.isTestingCustomModel || cur.isImportingCustomModel || cur.isExporting || cur.isBuildingPreviewProxy) {
+            showToast("Wait for current operation to finish before testing.")
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isTestingCustomModel = true,
+                    customTestResultText = "Running cutout test..."
+                )
+            }
+            var sampleBmp: Bitmap? = null
+            try {
+                val clips = _uiState.value.userClips
+                val firstImgClip = clips.firstOrNull { it.isImage } ?: clips.firstOrNull()
+                val loadedBmp = withContext(Dispatchers.IO) {
+                    if (firstImgClip != null && firstImgClip.localFile.exists()) {
+                        if (firstImgClip.isImage) {
+                            FrameExtractor.decodeImageBitmap(firstImgClip.localFile, 720)
+                        } else {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(firstImgClip.localFile.absolutePath)
+                                FrameExtractor.extractVideoFrame(
+                                    retriever = retriever,
+                                    durationSec = firstImgClip.durationSec,
+                                    timeSec = 0f,
+                                    maxEdge = 720,
+                                    exact = true
+                                )
+                            } finally {
+                                runCatching { retriever.release() }
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                } ?: buildSampleTestBitmap()
+                sampleBmp = loadedBmp
+
+                val testRes = services.smartSegmenter.testCustomModelOnBitmap(loadedBmp, type)
+                if (!testRes.success || testRes.cutoutBitmap == null) {
+                    val errText = testRes.errorMsg ?: "Cutout test failed."
+                    _uiState.update {
+                        it.copy(
+                            isTestingCustomModel = false,
+                            customTestResultText = "Test failed: $errText"
+                        )
+                    }
+                    appendLog("Slot test error: $errText")
+                    showToast("Test failed: $errText")
+                } else {
+                    val resultSummary = "${testRes.elapsedMs}ms • ${testRes.summary}"
+                    _uiState.update {
+                        it.copy(
+                            isTestingCustomModel = false,
+                            customTestPreviewBitmap = testRes.cutoutBitmap,
+                            customTestResultText = resultSummary
+                        )
+                    }
+                    appendLog("${customSlotLabel(type)} quick test → $resultSummary")
+                    showToast("Cutout test complete (${testRes.elapsedMs}ms)!")
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isTestingCustomModel = false,
+                        customTestResultText = "Test cancelled."
+                    )
+                }
+                throw ce
+            } catch (err: Throwable) {
+                val msg = err.message ?: "Test error"
+                _uiState.update {
+                    it.copy(
+                        isTestingCustomModel = false,
+                        customTestResultText = "Test error: $msg"
+                    )
+                }
+                appendLog("Slot test error: $msg")
+                showToast("Test failed: $msg")
+            } finally {
+                if (sampleBmp != null && !sampleBmp.isRecycled) {
+                    sampleBmp.recycle()
+                }
+            }
+        }
+    }
+
+    private fun buildSampleTestBitmap(): Bitmap {
+        val w = 384
+        val h = 384
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                intArrayOf(Color.rgb(24, 34, 62), Color.rgb(66, 86, 128)),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
+
+        // Simple person silhouette figure for offline testing when no clip is loaded
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(214, 54, 58) }
+        val skinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(232, 184, 152) }
+        val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(28, 22, 24) }
+        canvas.drawOval(w * 0.22f, h * 0.56f, w * 0.78f, h * 1.15f, bodyPaint)
+        canvas.drawCircle(w * 0.50f, h * 0.34f, w * 0.16f, skinPaint)
+        canvas.drawArc(w * 0.33f, h * 0.16f, w * 0.67f, h * 0.44f, 180f, 180f, true, hairPaint)
+        return bmp
+    }
+
+    private fun queryAvailableRamMb(): Long {
+        return runCatching {
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@runCatching -1L
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            mi.availMem / (1024L * 1024L)
+        }.getOrDefault(-1L)
+    }
+
     fun removeCustomModel(type: CustomVisionModelType) {
         val cur = _uiState.value
-        if (cur.isImportingCustomModel) return
+        if (cur.isImportingCustomModel || cur.isTestingCustomModel) return
         if (cur.isExporting || cur.isBuildingPreviewProxy) {
             showToast("Wait for current render/export to finish before removing a model.")
             return
@@ -734,7 +923,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 when (type) {
                     CustomVisionModelType.PHOTO_DETAIL -> st.copy(
                         customPhotoModelInfo = null,
-                        customModelStatusText = "$slotLabel removed — built-in EdgeSAM fallback active."
+                        customModelStatusText = "$slotLabel removed — built-in EdgeSAM fallback active.",
+                        customTestPreviewBitmap = null,
+                        customTestResultText = ""
                     )
                     CustomVisionModelType.VIDEO_TRACKING -> st.copy(
                         customVideoModelInfo = null,
@@ -753,7 +944,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             photoPath = st.customPhotoModelInfo?.filePath?.takeIf { it.isNotBlank() },
             videoPath = st.customVideoModelInfo?.filePath?.takeIf { it.isNotBlank() },
             photoDecoderPath = st.customPhotoModelInfo?.decoderFilePath?.takeIf { it.isNotBlank() },
-            videoDecoderPath = st.customVideoModelInfo?.decoderFilePath?.takeIf { it.isNotBlank() }
+            videoDecoderPath = st.customVideoModelInfo?.decoderFilePath?.takeIf { it.isNotBlank() },
+            photoProfile = st.customPhotoModelInfo?.profile ?: CustomVisionSlotProfile(),
+            videoProfile = st.customVideoModelInfo?.profile ?: CustomVisionSlotProfile()
         )
     }
 
@@ -777,6 +970,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             null
         }
         val savedName = prefs.getCustomModelName(type).ifBlank { file.name }
+        val savedProfile = prefs.getCustomSlotProfile(type)
         val slotDir = File(File(app.filesDir, "custom_models"), customSlotDirName(type))
         val totalBytes = if (slotDir.exists() && slotDir.isDirectory) {
             slotDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -790,7 +984,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             decoderFilePath = decoderFile?.absolutePath,
             fileSizeMb = totalBytes / (1024f * 1024f),
             isLoaded = false,
-            errorMsg = null
+            errorMsg = null,
+            profile = savedProfile
         )
     }
 
@@ -2777,6 +2972,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             "#$i [${if (c.isImage) "IMG" else "VID"}] ${c.name} (${"%.1f".format(c.durationSec)}s, ${c.width}x${c.height}${if (c.hasAudio) ", audio:${"%.1f".format(c.audioDurationSec)}s" else ""})"
         }.joinToString(" | ").ifBlank { "None (Pure Procedural)" }
 
+        val slot1Summary = st.customPhotoModelInfo?.let { info ->
+            val prof = info.profile
+            "${info.fileName} (${"%.1f".format(info.fileSizeMb)}MB, ${prof.detectedSummary.ifBlank { prof.family.label }}, norm=${prof.normPreset.label}, size=${prof.inputSizeCap.label}, invert=${prof.invertMask})"
+        } ?: "Built-in EdgeSAM -> MediaPipe"
+
+        val slot2Summary = st.customVideoModelInfo?.let { info ->
+            "${info.fileName} (${"%.1f".format(info.fileSizeMb)}MB, ${info.profile.detectedSummary.ifBlank { info.profile.family.label }})"
+        } ?: "Built-in EdgeSAM -> MediaPipe"
+
         val usageLines = if (costSummary.byStage.isNotEmpty()) {
             buildList {
                 add("")
@@ -2814,6 +3018,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             "Selected Model: ${st.selectedModel.ifBlank { "None" }}",
             if (st.apiProvider == ProviderMode.AI_STUDIO) "Thinking Level: ${st.thinkingLevel.wireValue}" else null,
             "API Keys Count: ${st.apiKeys.size}",
+            "Slot 1 Photo Vision: $slot1Summary",
+            "Slot 2 Video Vision: $slot2Summary",
             "Reference Source: $refDesc",
             "Custom Audio: ${st.customAudioName.ifBlank { "None" }}",
             "Prompt / Notes: ${st.extraNotes.trim().ifBlank { "None" }}",
