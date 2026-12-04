@@ -12,6 +12,8 @@ data class CachedSamEmbedding(
  * Thread-safe multi-frame LRU cache for SmartSegmenter:
  * - Caches EfficientDet box lists, bfloat16-compressed EdgeSAM encoder embeddings, and quantized 8-bit masks
  *   so slow-motion, forward-reverse ramps, scrubbing, and re-exports avoid redundant ONNX/TFLite runs.
+ * - Also caches resolution-independent 1-stage raw alpha mattes keyed by (sourceHash, modelSignature, profileSignature)
+ *   so 1-stage custom models execute only once per photo regardless of JS output draw sizes.
  * - Stores masks internally as compact ByteArrays (4x smaller than FloatArrays) and embeddings as bfloat16
  *   ShortArrays (2x smaller than FloatArrays) to hold more keyframes safely on heap.
  * - Incorporates dynamic pinSignature so user mask touch-up pins invalidate only affected frames.
@@ -22,7 +24,8 @@ class MaskCacheManager(
     private val maxEmbeddings: Int = 16,
     private val maxSamMasks: Int = 64,
     private val maxMediaPipeMasks: Int = 36,
-    private val maxBoxes: Int = 96
+    private val maxBoxes: Int = 96,
+    private val maxRawMasks: Int = 24
 ) {
     private data class MaskKey(
         val frameHash: Int,
@@ -31,6 +34,12 @@ class MaskCacheManager(
         val promptSignature: Int,
         val pinSignature: Int = 0,
         val modelSignature: Int = 0
+    )
+
+    private data class RawMaskKey(
+        val sourceHash: Int,
+        val modelSignature: Int,
+        val profileSignature: Int
     )
 
     private data class CompactMask(
@@ -79,6 +88,12 @@ class MaskCacheManager(
         }
     }
 
+    private val rawAlphaCache = object : LinkedHashMap<RawMaskKey, CompactMask>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<RawMaskKey, CompactMask>?): Boolean {
+            return size > maxRawMasks
+        }
+    }
+
     fun getMediaPipeMask(frameHash: Int, width: Int, height: Int, pinSignature: Int = 0): MaskResult? {
         val key = MaskKey(frameHash, width, height, 0, pinSignature, 0)
         val compact = synchronized(lock) { mediaPipeMaskCache[key] } ?: return null
@@ -116,6 +131,29 @@ class MaskCacheManager(
         }
     }
 
+    fun getRawAlphaMask(
+        sourceHash: Int,
+        modelSignature: Int,
+        profileSignature: Int
+    ): MaskResult? {
+        val key = RawMaskKey(sourceHash, modelSignature, profileSignature)
+        val compact = synchronized(lock) { rawAlphaCache[key] } ?: return null
+        return expandMask(compact)
+    }
+
+    fun putRawAlphaMask(
+        sourceHash: Int,
+        modelSignature: Int,
+        profileSignature: Int,
+        mask: MaskResult
+    ) {
+        val compact = compressMask(mask) ?: return
+        val key = RawMaskKey(sourceHash, modelSignature, profileSignature)
+        synchronized(lock) {
+            rawAlphaCache[key] = compact
+        }
+    }
+
     fun getSamMask(
         frameHash: Int,
         width: Int,
@@ -144,8 +182,9 @@ class MaskCacheManager(
     }
 
     /**
-     * Clears cached mask bitmaps only, while preserving heavy 1024x1024 EdgeSAM embeddings
-     * and detection boxes. Makes single-frame interactive mask pin updates take ~40ms instead of 3.2s!
+     * Clears cached mask bitmaps only, while preserving heavy 1024x1024 EdgeSAM embeddings,
+     * 1-stage base raw alpha mattes, and detection boxes. Makes single-frame interactive mask
+     * pin updates take ~20-40ms instead of re-running ONNX!
      */
     fun clearMasksOnly() {
         synchronized(lock) {
@@ -155,13 +194,14 @@ class MaskCacheManager(
     }
 
     /**
-     * Clears only SAM masks and embeddings when custom models are imported, removed, or swapped,
-     * keeping EfficientDet box detections and MediaPipe masks intact.
+     * Clears only SAM masks, embeddings, and custom raw mattes when custom models are imported,
+     * removed, or calibrated, keeping EfficientDet box detections and MediaPipe masks intact.
      */
     fun clearSamCaches() {
         synchronized(lock) {
             embeddingCache.clear()
             samMaskCache.clear()
+            rawAlphaCache.clear()
         }
     }
 
@@ -171,6 +211,7 @@ class MaskCacheManager(
             samMaskCache.clear()
             mediaPipeMaskCache.clear()
             boxesCache.clear()
+            rawAlphaCache.clear()
         }
     }
 
