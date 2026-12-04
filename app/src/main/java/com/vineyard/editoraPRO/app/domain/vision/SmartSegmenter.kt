@@ -563,7 +563,7 @@ class SmartSegmenter(
                     customPhotoModelPath = null
                     return@withLock null
                 }
-                val (session, err) = createOrtSessionWithError(env, file, allowNnapi = true)
+                val (session, err) = createOrtSessionWithError(env, file, allowNnapi = false)
                 if (session == null) {
                     onLog("Custom Photo model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
                     return@withLock null
@@ -603,7 +603,7 @@ class SmartSegmenter(
                     customVideoModelPath = null
                     return@withLock null
                 }
-                val (session, err) = createOrtSessionWithError(env, file, allowNnapi = true)
+                val (session, err) = createOrtSessionWithError(env, file, allowNnapi = false)
                 if (session == null) {
                     onLog("Custom Video model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
                     return@withLock null
@@ -634,12 +634,12 @@ class SmartSegmenter(
             onLog("$label pair file missing; falling back to EdgeSAM.")
             return null
         }
-        val (encSession, encErr) = createOrtSessionWithError(env, encFile, allowNnapi = true)
+        val (encSession, encErr) = createOrtSessionWithError(env, encFile, allowNnapi = false)
         if (encSession == null) {
             onLog("$label encoder load failed (${encErr ?: "unknown"}); falling back to EdgeSAM.")
             return null
         }
-        val (decSession, decErr) = createOrtSessionWithError(env, decFile, allowNnapi = true)
+        val (decSession, decErr) = createOrtSessionWithError(env, decFile, allowNnapi = false)
         if (decSession == null) {
             runCatching { encSession.close() }
             onLog("$label decoder load failed (${decErr ?: "unknown"}); falling back to EdgeSAM.")
@@ -1544,6 +1544,7 @@ class SmartSegmenter(
 
                     val customSlot = ensureCustomSessionLocked(isImage)
                     if (customSlot != null) {
+                        val customStartMs = SystemClock.elapsedRealtime()
                         val customMask = runCatching {
                             when (customSlot) {
                                 is ActiveCustomSlot.Single -> runCustomOnnxMaskLocked(
@@ -1579,6 +1580,8 @@ class SmartSegmenter(
                         }
 
                         if (customMask != null) {
+                            val customElapsed = SystemClock.elapsedRealtime() - customStartMs
+                            onLog("Slot ${if (isImage) 1 else 2} Custom ${if (isImage) "Photo" else "Video"} (${w}x${h}) completed in ${customElapsed}ms")
                             var refined = customMask
                             if (trackedPins.isNotEmpty()) {
                                 refined = MaskPatchTracker.applyColorAwareRefinement(refined, workBmp, trackedPins)
