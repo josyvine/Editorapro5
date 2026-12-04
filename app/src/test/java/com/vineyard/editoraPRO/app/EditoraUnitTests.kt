@@ -1,13 +1,23 @@
 package com.vineyard.editoraPRO.app
 
+import com.vineyard.editoraPRO.app.data.model.CustomActivationMode
+import com.vineyard.editoraPRO.app.data.model.CustomInputSizeCap
+import com.vineyard.editoraPRO.app.data.model.CustomModelFamily
+import com.vineyard.editoraPRO.app.data.model.CustomNormPreset
+import com.vineyard.editoraPRO.app.data.model.CustomOutputHeadMode
+import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
 import com.vineyard.editoraPRO.app.data.model.Stage2PlanResult
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
 import com.vineyard.editoraPRO.app.data.remote.GeminiClient
 import com.vineyard.editoraPRO.app.domain.media.BeatDetector
+import com.vineyard.editoraPRO.app.domain.vision.CustomOnnxModelAdapter
 import com.vineyard.editoraPRO.app.security.SecurityGuard
 import com.vineyard.editoraPRO.app.ui.StagePromptFactory
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -116,5 +126,92 @@ class EditoraUnitTests {
             durationSec = 1.0f
         )
         assertTrue(BeatDetector.detectAudioBeats(silent).isEmpty())
+    }
+
+    @Test
+    fun `custom ONNX adapter converts float to float16 and back accurately`() {
+        val testValues = floatArrayOf(0.0f, 1.0f, -1.0f, 0.5f, -0.5f, 12.34f, -56.78f, 0.001f)
+        for (v in testValues) {
+            val half = CustomOnnxModelAdapter.floatToFloat16(v)
+            val restored = CustomOnnxModelAdapter.float16ToFloat(half)
+            assertEquals(v, restored, 0.01f)
+        }
+    }
+
+    @Test
+    fun `normalization presets compute correct constants`() {
+        val imageNet = CustomOnnxModelAdapter.normConstants(CustomNormPreset.IMAGENET)
+        assertEquals(123.675f, imageNet[0], 0.001f)
+        assertEquals(116.28f, imageNet[1], 0.001f)
+        assertEquals(103.53f, imageNet[2], 0.001f)
+        assertEquals(1f / 58.395f, imageNet[3], 0.0001f)
+
+        val centeredHalf = CustomOnnxModelAdapter.normConstants(CustomNormPreset.CENTERED_HALF)
+        assertEquals(127.5f, centeredHalf[0], 0.001f)
+        assertEquals(1f / 255f, centeredHalf[3], 0.0001f)
+
+        val centeredOne = CustomOnnxModelAdapter.normConstants(CustomNormPreset.CENTERED_ONE)
+        assertEquals(127.5f, centeredOne[0], 0.001f)
+        assertEquals(1f / 127.5f, centeredOne[3], 0.0001f)
+
+        val zeroToOne = CustomOnnxModelAdapter.normConstants(CustomNormPreset.ZERO_TO_ONE)
+        assertEquals(0f, zeroToOne[0], 0.001f)
+        assertEquals(1f / 255f, zeroToOne[3], 0.0001f)
+    }
+
+    @Test
+    fun `letterbox computation preserves aspect ratio without distortion`() {
+        val (w1, h1) = CustomOnnxModelAdapter.computeLetterboxSize(
+            srcW = 720,
+            srcH = 1080,
+            dstW = 512,
+            dstH = 512
+        )
+        assertEquals(341, w1)
+        assertEquals(512, h1)
+
+        val (w2, h2) = CustomOnnxModelAdapter.computeLetterboxSize(
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1024,
+            dstH = 1024
+        )
+        assertEquals(1024, w2)
+        assertEquals(576, h2)
+    }
+
+    @Test
+    fun `logits detection accurately identifies unbounded vs probability tensors`() {
+        val logits = floatArrayOf(-2.5f, 0.0f, 4.8f, -0.1f)
+        assertTrue(CustomOnnxModelAdapter.shouldTreatAsLogits(logits, logits.size))
+
+        val probabilities = floatArrayOf(0.0f, 0.12f, 0.65f, 1.0f)
+        assertFalse(CustomOnnxModelAdapter.shouldTreatAsLogits(probabilities, probabilities.size))
+    }
+
+    @Test
+    fun `custom slot profile serialization is lossless`() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val profile = CustomVisionSlotProfile(
+            family = CustomModelFamily.DIRECT_MATTE_1STAGE,
+            normPreset = CustomNormPreset.CENTERED_HALF,
+            outputHeadMode = CustomOutputHeadMode.FIRST_HEAD,
+            activationMode = CustomActivationMode.ALREADY_PROBABILITY,
+            inputSizeCap = CustomInputSizeCap.RES_512,
+            invertMask = false,
+            detectedSummary = "RMBG-1.4 • NCHW 1024x1024 • -0.5..0.5"
+        )
+
+        val serialized = json.encodeToString(profile)
+        val deserialized = json.decodeFromString<CustomVisionSlotProfile>(serialized)
+
+        assertEquals(profile.family, deserialized.family)
+        assertEquals(profile.normPreset, deserialized.normPreset)
+        assertEquals(profile.outputHeadMode, deserialized.outputHeadMode)
+        assertEquals(profile.activationMode, deserialized.activationMode)
+        assertEquals(profile.inputSizeCap, deserialized.inputSizeCap)
+        assertEquals(profile.invertMask, deserialized.invertMask)
+        assertEquals(profile.detectedSummary, deserialized.detectedSummary)
+        assertEquals(profile.signatureHash(), deserialized.signatureHash())
     }
 }
