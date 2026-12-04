@@ -118,7 +118,8 @@ class SmartSegmenter(
         val origSizeInputName: String?,
         val origSizeInputType: OnnxJavaType?,
         val origSizeRank: Int,
-        val outputNames: List<String>
+        val outputNames: List<String>,
+        val isPreprocessWrapper: Boolean = false
     )
 
     private data class CustomDecoderSpec(
@@ -726,7 +727,7 @@ class SmartSegmenter(
         s2: OrtSession,
         path2: String
     ): PairInspectionResult {
-        val enc1 = inspectAsEncoder(s1)
+        val enc1 = inspectAsEncoder(s1, path1)
         val dec2 = inspectAsDecoder(s2)
         if (enc1 != null && dec2 != null) {
             val map = matchEncoderOutputsToDecoder(s1, dec2)
@@ -734,7 +735,7 @@ class SmartSegmenter(
                 return PairInspectionResult(path1, path2, enc1, dec2, map, null)
             }
         }
-        val enc2 = inspectAsEncoder(s2)
+        val enc2 = inspectAsEncoder(s2, path2)
         val dec1 = inspectAsDecoder(s1)
         if (enc2 != null && dec1 != null) {
             val map = matchEncoderOutputsToDecoder(s2, dec1)
@@ -750,7 +751,7 @@ class SmartSegmenter(
         )
     }
 
-    private fun inspectAsEncoder(session: OrtSession): CustomEncoderSpec? {
+    private fun inspectAsEncoder(session: OrtSession, path: String? = null): CustomEncoderSpec? {
         val inputs = session.inputInfo
         val outputs = session.outputInfo
         if (inputs.isEmpty() || outputs.isEmpty()) return null
@@ -808,6 +809,15 @@ class SmartSegmenter(
         val isDynamicSpatial = (rawH <= 0L || rawW <= 0L)
         val inputH = if (rawH in 16L..2048L) rawH.toInt() else 1024
         val inputW = if (rawW in 16L..2048L) rawW.toInt() else 1024
+
+        val isPreprocessWrapper = (path?.let { p ->
+            val l = File(p).name.lowercase()
+            l.contains("preprocess") || l.contains("prep")
+        } ?: false) || session.inputInfo.keys.any {
+            val l = it.lowercase()
+            l.contains("preprocess") || l.contains("prep")
+        }
+
         return CustomEncoderSpec(
             imageInputName = imgName,
             imageInputType = ti.type,
@@ -819,7 +829,8 @@ class SmartSegmenter(
             origSizeInputName = origSizeName,
             origSizeInputType = origSizeType,
             origSizeRank = origSizeRank,
-            outputNames = outputs.keys.toList()
+            outputNames = outputs.keys.toList(),
+            isPreprocessWrapper = isPreprocessWrapper
         )
     }
 
@@ -1877,20 +1888,29 @@ class SmartSegmenter(
         val decSpec = bundle.decoderSpec
 
         val isRank3Preprocess = (encSpec.imageRank == 3 && encSpec.isDynamicSpatial)
+        val isPreprocess = encSpec.isPreprocessWrapper || isRank3Preprocess
         val inW = if (isRank3Preprocess) workBmp.width else encSpec.inputW
         val inH = if (isRank3Preprocess) workBmp.height else encSpec.inputH
 
         val scale1024 = 1024f / max(workBmp.width, workBmp.height).coerceAtLeast(1).toFloat()
-        val promptSpaceW = if (isRank3Preprocess) (workBmp.width * scale1024).roundToInt().coerceIn(1, 1024) else {
+        val promptSpaceW = if (isRank3Preprocess) {
+            (workBmp.width * scale1024).roundToInt().coerceIn(1, 1024)
+        } else if (isPreprocess) {
+            inW
+        } else {
             val sc = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
             (workBmp.width * sc).roundToInt().coerceIn(1, inW)
         }
-        val promptSpaceH = if (isRank3Preprocess) (workBmp.height * scale1024).roundToInt().coerceIn(1, 1024) else {
+        val promptSpaceH = if (isRank3Preprocess) {
+            (workBmp.height * scale1024).roundToInt().coerceIn(1, 1024)
+        } else if (isPreprocess) {
+            inH
+        } else {
             val sc = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
             (workBmp.height * sc).roundToInt().coerceIn(1, inH)
         }
-        val validW = if (isRank3Preprocess) inW else promptSpaceW
-        val validH = if (isRank3Preprocess) inH else promptSpaceH
+        val validW = if (isPreprocess) inW else promptSpaceW
+        val validH = if (isPreprocess) inH else promptSpaceH
 
         // 1. Reuse cached encoder output bundle on same frame (e.g., instant Step 3 mask pin tweaks)
         val cachedPair = lastCustomPairEmbedding?.takeIf {
@@ -1904,6 +1924,12 @@ class SmartSegmenter(
             if (isRank3Preprocess) {
                 prepBmp = workBmp
                 shouldRecyclePrep = false
+            } else if (isPreprocess) {
+                val bmp = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.drawBitmap(workBmp, Rect(0, 0, workBmp.width, workBmp.height), Rect(0, 0, inW, inH), samScalePaint)
+                prepBmp = bmp
+                shouldRecyclePrep = true
             } else if (inW == 1024 && inH == 1024) {
                 val bmp = samScaled1024Bmp?.takeIf { !it.isRecycled }
                     ?: Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888).also {
@@ -1945,7 +1971,7 @@ class SmartSegmenter(
                 isNchw = encSpec.isNchw,
                 type = encSpec.imageInputType,
                 rank = encSpec.imageRank,
-                raw255Float = isRank3Preprocess
+                raw255Float = isPreprocess
             )
             val encCreated = mutableListOf<OnnxTensor>(imgTensor)
             val encInputs = mutableMapOf<String, OnnxTensor>(encSpec.imageInputName to imgTensor)
@@ -2084,7 +2110,9 @@ class SmartSegmenter(
 
             if (decSpec.origSizeInputName != null && decSpec.origSizeInputType != null) {
                 val sizeShape = if (decSpec.origSizeRank == 2) longArrayOf(1, 2) else longArrayOf(2)
-                val sTensor = createNumericTensor(env, floatArrayOf(outH.toFloat(), outW.toFloat()), sizeShape, decSpec.origSizeInputType)
+                val origH = if (isPreprocess) inH.toFloat() else outH.toFloat()
+                val origW = if (isPreprocess) inW.toFloat() else outW.toFloat()
+                val sTensor = createNumericTensor(env, floatArrayOf(origH, origW), sizeShape, decSpec.origSizeInputType)
                 decInputs[decSpec.origSizeInputName] = sTensor
                 createdTensors.add(sTensor)
             }
@@ -2103,7 +2131,7 @@ class SmartSegmenter(
                     inH = refGridH,
                     outW = outW,
                     outH = outH,
-                    useAspectPadding = true,
+                    useAspectPadding = !isPreprocess,
                     persistVideoMask = (!isImage && decSpec.maskInputName != null),
                     tSec = tSec
                 )
