@@ -19,7 +19,11 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
+import com.vineyard.editoraPRO.app.data.model.CustomActivationMode
+import com.vineyard.editoraPRO.app.data.model.CustomModelFamily
+import com.vineyard.editoraPRO.app.data.model.CustomNormPreset
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
+import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
 import com.vineyard.editoraPRO.app.data.model.DetectedBox
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +37,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
+import java.util.Locale
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -61,15 +66,24 @@ data class CustomModelValidationResult(
     val errorMsg: String? = null,
     val summary: String = "",
     val resolvedEncoderPath: String? = null,
-    val resolvedDecoderPath: String? = null
+    val resolvedDecoderPath: String? = null,
+    val detectedProfile: CustomVisionSlotProfile = CustomVisionSlotProfile()
+)
+
+data class CustomModelTestResult(
+    val success: Boolean,
+    val cutoutBitmap: Bitmap? = null,
+    val elapsedMs: Long = 0L,
+    val summary: String = "",
+    val errorMsg: String? = null
 )
 
 /**
- * 5-Model Cooperative Vision Engine + Dual On-Demand Custom ONNX / ZIP Slots:
+ * 5-Model Cooperative Vision Engine + Dual On-Demand Universal Custom ONNX / ZIP Slots:
  * - Tier 1 (Fast All-People MediaPipe): deeplab_v3.tflite (class 15) + selfie_multiclass_256x256.tflite (1 - class 0) with selfie-prioritized fusion.
  * - Tier 2 (Zero-Click Detection & Promptable HD Cutout): efficientdet_lite0.tflite + edge_sam_3x_encoder.onnx + edge_sam_3x_decoder.onnx.
  * - Optional Dual Custom Slots (Mutually Exclusive Lazy Loading, single .onnx OR 2-part encoder+decoder .onnx pair):
- *     * Slot 1 (Photo Detail): Light HQ-SAM / HQ-SAM ONNX (loaded only when isImage == true).
+ *     * Slot 1 (Photo Detail): Universal 1-Stage Matting (BiRefNet-Lite, RMBG-1.4/2.0, IS-Net, U2-Net, MODNet, InSPyReNet) OR 2-Part SAM (SAM 2.1, HQ-SAM, EdgeSAM).
  *     * Slot 2 (Video Tracking): SAM 2.1 Tiny ONNX (loaded only when isImage == false).
  * - Interactive Mask Refiner: Bidirectional tracking + EdgeSAM/Custom point prompt injection + local color-aware circle snapping.
  */
@@ -81,6 +95,7 @@ class SmartSegmenter(
         val imageInputName: String,
         val imageInputType: OnnxJavaType,
         val isNchw: Boolean,
+        val isDynamicSpatial: Boolean,
         val inputW: Int,
         val inputH: Int,
         val coordsInputName: String?,
@@ -101,10 +116,12 @@ class SmartSegmenter(
         val origSizeInputType: OnnxJavaType?,
         val origSizeRank: Int,
         val maskOutputName: String,
-        val scoreOutputName: String?
+        val maskOutputCandidates: List<String>,
+        val scoreOutputName: String?,
+        val defaultProfile: CustomVisionSlotProfile
     ) {
         val hasPromptInputs: Boolean
-            get() = coordsInputName != null || boxesInputName != null || origSizeInputName != null
+            get() = coordsInputName != null || boxesInputName != null
     }
 
     private data class CustomEncoderSpec(
@@ -142,6 +159,7 @@ class SmartSegmenter(
         val origSizeInputType: OnnxJavaType?,
         val origSizeRank: Int,
         val maskOutputName: String,
+        val maskOutputCandidates: List<String>,
         val scoreOutputName: String?
     )
 
@@ -150,7 +168,8 @@ class SmartSegmenter(
         val encoderSpec: CustomEncoderSpec,
         val decoderSession: OrtSession,
         val decoderSpec: CustomDecoderSpec,
-        val encoderToDecoderMap: Map<String, String>
+        val encoderToDecoderMap: Map<String, String>,
+        val defaultProfile: CustomVisionSlotProfile
     )
 
     private data class CachedCustomPairEmbedding(
@@ -171,7 +190,7 @@ class SmartSegmenter(
     private var samEncoderSession: OrtSession? = null
     private var samDecoderSession: OrtSession? = null
 
-    // Dual on-demand custom vision ONNX paths (single file or encoder+decoder pair)
+    // Dual on-demand custom vision ONNX paths & profiles (single file or encoder+decoder pair)
     @Volatile
     private var customPhotoModelPath: String? = null
 
@@ -179,10 +198,22 @@ class SmartSegmenter(
     private var customPhotoDecoderPath: String? = null
 
     @Volatile
+    private var customPhotoDisplayName: String? = null
+
+    @Volatile
+    private var customPhotoProfile: CustomVisionSlotProfile = CustomVisionSlotProfile()
+
+    @Volatile
     private var customVideoModelPath: String? = null
 
     @Volatile
     private var customVideoDecoderPath: String? = null
+
+    @Volatile
+    private var customVideoDisplayName: String? = null
+
+    @Volatile
+    private var customVideoProfile: CustomVisionSlotProfile = CustomVisionSlotProfile()
 
     private var customPhotoSession: OrtSession? = null
     private var customPhotoSpec: CustomOnnxSpec? = null
@@ -203,7 +234,7 @@ class SmartSegmenter(
     private var prevVideoOutW: Int = 0
     private var prevVideoOutH: Int = 0
 
-    // Multi-frame LRU cache for detections, EdgeSAM embeddings, and final masks
+    // Multi-frame LRU cache for detections, EdgeSAM embeddings, 1-stage raw mattes, and final masks
     private val maskCache = MaskCacheManager()
 
     // Pre-allocated reusable 1024x1024 EdgeSAM buffers (protected by inferMutex)
@@ -220,12 +251,20 @@ class SmartSegmenter(
         photoPath: String?,
         videoPath: String?,
         photoDecoderPath: String? = null,
-        videoDecoderPath: String? = null
+        videoDecoderPath: String? = null,
+        photoProfile: CustomVisionSlotProfile = CustomVisionSlotProfile(),
+        videoProfile: CustomVisionSlotProfile = CustomVisionSlotProfile(),
+        photoDisplayName: String? = null,
+        videoDisplayName: String? = null
     ) {
         customPhotoModelPath = photoPath?.takeIf { it.isNotBlank() && File(it).exists() }
         customPhotoDecoderPath = photoDecoderPath?.takeIf { it.isNotBlank() && File(it).exists() }
+        customPhotoProfile = photoProfile
+        customPhotoDisplayName = photoDisplayName
         customVideoModelPath = videoPath?.takeIf { it.isNotBlank() && File(it).exists() }
         customVideoDecoderPath = videoDecoderPath?.takeIf { it.isNotBlank() && File(it).exists() }
+        customVideoProfile = videoProfile
+        customVideoDisplayName = videoDisplayName
         lastCustomPairEmbedding = null
         resetTemporalVideoStateLocked()
     }
@@ -233,7 +272,9 @@ class SmartSegmenter(
     suspend fun setCustomModelPath(
         type: CustomVisionModelType,
         filePath: String?,
-        decoderFilePath: String? = null
+        decoderFilePath: String? = null,
+        profile: CustomVisionSlotProfile = CustomVisionSlotProfile(),
+        displayName: String? = null
     ) {
         val sanitized = filePath?.takeIf { it.isNotBlank() && File(it).exists() }
         val sanitizedDec = decoderFilePath?.takeIf { it.isNotBlank() && File(it).exists() }
@@ -244,17 +285,46 @@ class SmartSegmenter(
                         closeCustomPhotoSessionLocked()
                         customPhotoModelPath = sanitized
                         customPhotoDecoderPath = sanitizedDec
+                        customPhotoProfile = profile
+                        customPhotoDisplayName = displayName
                     }
                     CustomVisionModelType.VIDEO_TRACKING -> {
                         closeCustomVideoSessionLocked()
                         customVideoModelPath = sanitized
                         customVideoDecoderPath = sanitizedDec
+                        customVideoProfile = profile
+                        customVideoDisplayName = displayName
                         resetTemporalVideoStateLocked()
                     }
                 }
             }
         }
         maskCache.clearSamCaches()
+    }
+
+    suspend fun setCustomSlotProfile(
+        type: CustomVisionModelType,
+        profile: CustomVisionSlotProfile
+    ) {
+        inferMutex.withLock {
+            when (type) {
+                CustomVisionModelType.PHOTO_DETAIL -> customPhotoProfile = profile
+                CustomVisionModelType.VIDEO_TRACKING -> {
+                    customVideoProfile = profile
+                    resetTemporalVideoStateLocked()
+                }
+            }
+        }
+        maskCache.clearSamCaches()
+    }
+
+    fun isDirectMattingSlot(isImage: Boolean): Boolean {
+        val path = if (isImage) customPhotoModelPath else customVideoModelPath
+        if (path.isNullOrBlank()) return false
+        val profile = if (isImage) customPhotoProfile else customVideoProfile
+        if (profile.isDirectMatting()) return true
+        val spec = if (isImage) customPhotoSpec else customVideoSpec
+        return spec != null && !spec.hasPromptInputs
     }
 
     fun isCustomSessionLoaded(type: CustomVisionModelType): Boolean = when (type) {
@@ -264,17 +334,19 @@ class SmartSegmenter(
 
     /**
      * Validates a single unified ONNX file OR a 2-file encoder+decoder ONNX pair cleanly on IO,
-     * auto-detecting which file is encoder and which is decoder, then immediately closing temporary sessions (0 MB RAM).
+     * auto-detecting which file is encoder and which is decoder plus model family/norm defaults,
+     * then immediately closing temporary sessions (0 MB RAM).
      */
     suspend fun validateCustomModel(
         filePath: String,
         type: CustomVisionModelType
-    ): CustomModelValidationResult = validateCustomModelPair(filePath, null, type)
+    ): CustomModelValidationResult = validateCustomModelPair(filePath, null, type, null)
 
     suspend fun validateCustomModelPair(
         primaryPath: String,
         secondaryPath: String?,
-        type: CustomVisionModelType
+        type: CustomVisionModelType,
+        originalFileName: String? = null
     ): CustomModelValidationResult = withContext(Dispatchers.IO) {
         val f1 = File(primaryPath)
         if (!f1.exists() || f1.length() <= 1024L) {
@@ -312,21 +384,21 @@ class SmartSegmenter(
             }
 
             if (f2 == null) {
-                val (spec, specErr) = inspectCustomGraph(sess1)
+                val (spec, specErr) = inspectCustomGraph(sess1, originalFileName ?: f1.name)
                 if (spec == null) {
                     return@withContext CustomModelValidationResult(
                         isValid = false,
                         errorMsg = specErr ?: "Incompatible ONNX input/output graph."
                     )
                 }
-                val modeDesc = if (spec.hasPromptInputs) "Promptable SAM" else "Image-to-Mask"
-                val layoutDesc = if (spec.isNchw) "NCHW" else "NHWC"
+                val prof = spec.defaultProfile
                 return@withContext CustomModelValidationResult(
                     isValid = true,
                     errorMsg = null,
-                    summary = "${type.name}: $modeDesc ($layoutDesc ${spec.inputW}x${spec.inputH}, ${spec.imageInputType})",
+                    summary = "${type.name}: ${prof.detectedSummary}",
                     resolvedEncoderPath = f1.absolutePath,
-                    resolvedDecoderPath = null
+                    resolvedDecoderPath = null,
+                    detectedProfile = prof
                 )
             }
 
@@ -339,7 +411,13 @@ class SmartSegmenter(
                 )
             }
 
-            val pairCheck = inspectEncoderDecoderPair(sess1, f1.absolutePath, sess2, f2.absolutePath)
+            val pairCheck = inspectEncoderDecoderPair(
+                s1 = sess1,
+                path1 = f1.absolutePath,
+                s2 = sess2,
+                path2 = f2.absolutePath,
+                originalNameHint = originalFileName
+            )
             if (pairCheck.errorMsg != null) {
                 return@withContext CustomModelValidationResult(
                     isValid = false,
@@ -347,15 +425,14 @@ class SmartSegmenter(
                 )
             }
 
-            val encSpec = pairCheck.encoderSpec!!
-            val decSpec = pairCheck.decoderSpec!!
-            val summary = "${type.name}: 2-Part SAM (${if (encSpec.isNchw) "NCHW" else "NHWC"} ${encSpec.inputW}x${encSpec.inputH}, ${decSpec.embeddingInputs.size} embed input(s))"
+            val prof = pairCheck.defaultProfile
             CustomModelValidationResult(
                 isValid = true,
                 errorMsg = null,
-                summary = summary,
+                summary = "${type.name}: ${prof.detectedSummary}",
                 resolvedEncoderPath = pairCheck.encoderPath,
-                resolvedDecoderPath = pairCheck.decoderPath
+                resolvedDecoderPath = pairCheck.decoderPath,
+                detectedProfile = prof
             )
         } catch (err: Throwable) {
             CustomModelValidationResult(
@@ -365,6 +442,74 @@ class SmartSegmenter(
         } finally {
             runCatching { s1?.close() }
             runCatching { s2?.close() }
+        }
+    }
+
+    /**
+     * Quick 1-tap verification test for SettingsScreen Slot 1/2:
+     * Executes active custom slot (or built-in EdgeSAM when empty) on a sample photo
+     * and returns transparent cutout preview + exact latency + active profile summary.
+     */
+    suspend fun testCustomModelOnBitmap(
+        source: Bitmap,
+        type: CustomVisionModelType
+    ): CustomModelTestResult = withContext(Dispatchers.Default) {
+        if (source.isRecycled || source.width <= 1 || source.height <= 1) {
+            return@withContext CustomModelTestResult(success = false, errorMsg = "Invalid sample image.")
+        }
+        val isImage = (type == CustomVisionModelType.PHOTO_DETAIL)
+        val maxEdge = 480
+        val aspect = source.width.toFloat() / source.height.coerceAtLeast(1).toFloat()
+        val outW: Int
+        val outH: Int
+        if (aspect >= 1f) {
+            outW = min(source.width, maxEdge).coerceAtLeast(64)
+            outH = (outW / aspect).roundToInt().coerceAtLeast(64)
+        } else {
+            outH = min(source.height, maxEdge).coerceAtLeast(64)
+            outW = (outH * aspect).roundToInt().coerceAtLeast(64)
+        }
+
+        val startMs = SystemClock.elapsedRealtime()
+        return@withContext try {
+            val mask = getSamMask(
+                source = source,
+                outW = outW,
+                outH = outH,
+                promptOpts = SamPromptOptions(),
+                pins = emptyList(),
+                tSec = 0f,
+                isImage = isImage
+            )
+            val elapsed = SystemClock.elapsedRealtime() - startMs
+            val useSoftAlpha = isDirectMattingSlot(isImage)
+            val cutout = applyMaskToCutout(
+                source = source,
+                mask = mask,
+                feather = if (useSoftAlpha) 0.02f else 0.45f,
+                hardEdge = false,
+                threshold = 0.5f,
+                preserveSoftAlpha = useSoftAlpha
+            )
+            val activePath = if (isImage) customPhotoModelPath else customVideoModelPath
+            val activeProfile = if (isImage) customPhotoProfile else customVideoProfile
+            val label = if (!activePath.isNullOrBlank()) {
+                activeProfile.detectedSummary.ifBlank { activeProfile.family.label }
+            } else {
+                "Built-in EdgeSAM-3x"
+            }
+            CustomModelTestResult(
+                success = true,
+                cutoutBitmap = cutout,
+                elapsedMs = elapsed,
+                summary = "$label (${outW}x${outH})"
+            )
+        } catch (err: Throwable) {
+            CustomModelTestResult(
+                success = false,
+                elapsedMs = SystemClock.elapsedRealtime() - startMs,
+                errorMsg = err.message ?: "Test execution failed."
+            )
         }
     }
 
@@ -554,8 +699,13 @@ class SmartSegmenter(
             val path = customPhotoModelPath ?: return@withLock null
             val decPath = customPhotoDecoderPath
             if (!decPath.isNullOrBlank()) {
-                val bundle = loadCustomPairBundle(env, path, decPath, "Slot 1 Custom Photo")
-                    ?: return@withLock null
+                val bundle = loadCustomPairBundle(
+                    env = env,
+                    encPath = path,
+                    decPath = decPath,
+                    label = "Slot 1 Custom Photo",
+                    nameHint = customPhotoDisplayName ?: customPhotoProfile.detectedFamilyLabel.takeIf { it.isNotBlank() }
+                ) ?: return@withLock null
                 customPhotoPairBundle = bundle
                 return@withLock ActiveCustomSlot.Pair(bundle)
             } else {
@@ -569,7 +719,8 @@ class SmartSegmenter(
                     onLog("Custom Photo model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
                     return@withLock null
                 }
-                val (spec, specErr) = inspectCustomGraph(session)
+                val nameHint = customPhotoDisplayName ?: customPhotoProfile.detectedFamilyLabel.ifBlank { file.name }
+                val (spec, specErr) = inspectCustomGraph(session, nameHint)
                 if (spec == null) {
                     runCatching { session.close() }
                     onLog("Custom Photo graph invalid (${specErr ?: "unknown"}); falling back to EdgeSAM.")
@@ -577,7 +728,10 @@ class SmartSegmenter(
                 }
                 customPhotoSession = session
                 customPhotoSpec = spec
-                onLog("Slot 1 Custom Photo mmap-loaded: ${file.name} (${spec.inputW}x${spec.inputH})")
+                if (customPhotoProfile.family == CustomModelFamily.AUTO) {
+                    customPhotoProfile = spec.defaultProfile
+                }
+                onLog("Slot 1 Custom Photo mmap-loaded: ${file.name} (${spec.defaultProfile.detectedSummary})")
                 return@withLock ActiveCustomSlot.Single(session, spec)
             }
         } else {
@@ -594,8 +748,13 @@ class SmartSegmenter(
             val path = customVideoModelPath ?: return@withLock null
             val decPath = customVideoDecoderPath
             if (!decPath.isNullOrBlank()) {
-                val bundle = loadCustomPairBundle(env, path, decPath, "Slot 2 Custom Video")
-                    ?: return@withLock null
+                val bundle = loadCustomPairBundle(
+                    env = env,
+                    encPath = path,
+                    decPath = decPath,
+                    label = "Slot 2 Custom Video",
+                    nameHint = customVideoDisplayName ?: customVideoProfile.detectedFamilyLabel.takeIf { it.isNotBlank() }
+                ) ?: return@withLock null
                 customVideoPairBundle = bundle
                 return@withLock ActiveCustomSlot.Pair(bundle)
             } else {
@@ -609,7 +768,8 @@ class SmartSegmenter(
                     onLog("Custom Video model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
                     return@withLock null
                 }
-                val (spec, specErr) = inspectCustomGraph(session)
+                val nameHint = customVideoDisplayName ?: customVideoProfile.detectedFamilyLabel.ifBlank { file.name }
+                val (spec, specErr) = inspectCustomGraph(session, nameHint)
                 if (spec == null) {
                     runCatching { session.close() }
                     onLog("Custom Video graph invalid (${specErr ?: "unknown"}); falling back to EdgeSAM.")
@@ -617,7 +777,10 @@ class SmartSegmenter(
                 }
                 customVideoSession = session
                 customVideoSpec = spec
-                onLog("Slot 2 Custom Video mmap-loaded: ${file.name} (${spec.inputW}x${spec.inputH})")
+                if (customVideoProfile.family == CustomModelFamily.AUTO) {
+                    customVideoProfile = spec.defaultProfile
+                }
+                onLog("Slot 2 Custom Video mmap-loaded: ${file.name} (${spec.defaultProfile.detectedSummary})")
                 return@withLock ActiveCustomSlot.Single(session, spec)
             }
         }
@@ -627,7 +790,8 @@ class SmartSegmenter(
         env: OrtEnvironment,
         encPath: String,
         decPath: String,
-        label: String
+        label: String,
+        nameHint: String? = null
     ): CustomPairBundle? {
         val encFile = File(encPath)
         val decFile = File(decPath)
@@ -646,7 +810,7 @@ class SmartSegmenter(
             onLog("$label decoder load failed (${decErr ?: "unknown"}); falling back to EdgeSAM.")
             return null
         }
-        val pair = inspectEncoderDecoderPair(encSession, encFile.absolutePath, decSession, decFile.absolutePath)
+        val pair = inspectEncoderDecoderPair(encSession, encFile.absolutePath, decSession, decFile.absolutePath, nameHint)
         if (pair.errorMsg != null || pair.encoderSpec == null || pair.decoderSpec == null) {
             runCatching { encSession.close() }
             runCatching { decSession.close() }
@@ -661,7 +825,8 @@ class SmartSegmenter(
             encoderSpec = pair.encoderSpec,
             decoderSession = resolvedDecSess,
             decoderSpec = pair.decoderSpec,
-            encoderToDecoderMap = pair.embeddingMapping
+            encoderToDecoderMap = pair.embeddingMapping,
+            defaultProfile = pair.defaultProfile
         )
     }
 
@@ -706,6 +871,7 @@ class SmartSegmenter(
         val encoderSpec: CustomEncoderSpec? = null,
         val decoderSpec: CustomDecoderSpec? = null,
         val embeddingMapping: Map<String, String> = emptyMap(),
+        val defaultProfile: CustomVisionSlotProfile = CustomVisionSlotProfile(),
         val errorMsg: String? = null
     )
 
@@ -725,14 +891,16 @@ class SmartSegmenter(
         s1: OrtSession,
         path1: String,
         s2: OrtSession,
-        path2: String
+        path2: String,
+        originalNameHint: String? = null
     ): PairInspectionResult {
         val enc1 = inspectAsEncoder(s1, path1)
         val dec2 = inspectAsDecoder(s2)
         if (enc1 != null && dec2 != null) {
             val map = matchEncoderOutputsToDecoder(s1, dec2)
             if (map != null) {
-                return PairInspectionResult(path1, path2, enc1, dec2, map, null)
+                val prof = detectDefaultPairProfile(enc1, dec2, originalNameHint ?: File(path1).name)
+                return PairInspectionResult(path1, path2, enc1, dec2, map, prof, null)
             }
         }
         val enc2 = inspectAsEncoder(s2, path2)
@@ -740,7 +908,8 @@ class SmartSegmenter(
         if (enc2 != null && dec1 != null) {
             val map = matchEncoderOutputsToDecoder(s2, dec1)
             if (map != null) {
-                return PairInspectionResult(path2, path1, enc2, dec1, map, null)
+                val prof = detectDefaultPairProfile(enc2, dec1, originalNameHint ?: File(path2).name)
+                return PairInspectionResult(path2, path1, enc2, dec1, map, prof, null)
             }
         }
 
@@ -749,6 +918,50 @@ class SmartSegmenter(
         return PairInspectionResult(
             errorMsg = "Could not match encoder + decoder ONNX pair ($sig1 vs $sig2)."
         )
+    }
+
+    private fun detectDefaultPairProfile(
+        encSpec: CustomEncoderSpec,
+        decSpec: CustomDecoderSpec,
+        fileNameHint: String
+    ): CustomVisionSlotProfile {
+        val adapterEnc = CustomOnnxModelAdapter.EncoderSpec(
+            imageInputName = encSpec.imageInputName,
+            imageInputType = encSpec.imageInputType,
+            imageRank = encSpec.imageRank,
+            isDynamicSpatial = encSpec.isDynamicSpatial,
+            isNchw = encSpec.isNchw,
+            inputW = encSpec.inputW,
+            inputH = encSpec.inputH,
+            origSizeInputName = encSpec.origSizeInputName,
+            origSizeInputType = encSpec.origSizeInputType,
+            origSizeRank = encSpec.origSizeRank,
+            outputNames = encSpec.outputNames,
+            isPreprocessWrapper = encSpec.isPreprocessWrapper
+        )
+        val adapterDec = CustomOnnxModelAdapter.DecoderSpec(
+            embeddingInputs = decSpec.embeddingInputs,
+            coordsInputName = decSpec.coordsInputName,
+            coordsInputType = decSpec.coordsInputType,
+            labelsInputName = decSpec.labelsInputName,
+            labelsInputType = decSpec.labelsInputType,
+            boxesInputName = decSpec.boxesInputName,
+            boxesInputType = decSpec.boxesInputType,
+            boxesRank = decSpec.boxesRank,
+            maskInputName = decSpec.maskInputName,
+            maskInputType = decSpec.maskInputType,
+            maskInputH = decSpec.maskInputH,
+            maskInputW = decSpec.maskInputW,
+            hasMaskInputName = decSpec.hasMaskInputName,
+            hasMaskInputType = decSpec.hasMaskInputType,
+            hasMaskInputRank = decSpec.hasMaskInputRank,
+            origSizeInputName = decSpec.origSizeInputName,
+            origSizeInputType = decSpec.origSizeInputType,
+            origSizeRank = decSpec.origSizeRank,
+            maskOutputCandidates = decSpec.maskOutputCandidates,
+            scoreOutputName = decSpec.scoreOutputName
+        )
+        return CustomOnnxModelAdapter.detectDefaultPairProfile(adapterEnc, adapterDec, fileNameHint)
     }
 
     private fun inspectAsEncoder(session: OrtSession, path: String? = null): CustomEncoderSpec? {
@@ -903,9 +1116,8 @@ class SmartSegmenter(
             return null
         }
 
-        var maskOutName: String? = null
+        val maskCandidates = mutableListOf<Pair<String, Int>>()
         var scoreOutName: String? = null
-        var bestMaskScore = -1
 
         for ((name, node) in outputs) {
             val ti = node.info as? TensorInfo ?: continue
@@ -915,6 +1127,7 @@ class SmartSegmenter(
                 (shape.size == 1 && (shape[0] <= 8L) && (lower.contains("iou") || lower.contains("score")))
             ) {
                 if (scoreOutName == null) scoreOutName = name
+                continue
             }
 
             val isValidMaskTensor = when (shape.size) {
@@ -928,14 +1141,13 @@ class SmartSegmenter(
                 if (lower.contains("mask") || lower.contains("alpha") || lower.contains("matte") || lower.contains("pred")) priority += 5
                 if (lower.contains("high_res") || lower == "masks") priority += 3
                 if (shape.size == 4) priority += 2
-                if (priority > bestMaskScore) {
-                    bestMaskScore = priority
-                    maskOutName = name
-                }
+                maskCandidates.add(name to priority)
             }
         }
 
-        if (maskOutName == null) return null
+        if (maskCandidates.isEmpty()) return null
+        val sortedCandidates = maskCandidates.sortedByDescending { it.second }.map { it.first }
+        val maskOutName = sortedCandidates.first()
 
         return CustomDecoderSpec(
             embeddingInputs = embeddingInputs,
@@ -957,6 +1169,7 @@ class SmartSegmenter(
             origSizeInputType = origSizeType,
             origSizeRank = origSizeRank,
             maskOutputName = maskOutName,
+            maskOutputCandidates = sortedCandidates,
             scoreOutputName = scoreOutName
         )
     }
@@ -1001,6 +1214,14 @@ class SmartSegmenter(
                                 "interm_embeddings", "early_embeddings", "interm_embeds", "hq_feats", "interm_embedding"
                             )
                         }
+                    decLower.contains("high_res") ->
+                        encOutputs.firstOrNull {
+                            it !in usedEncOutputs && it.lowercase().contains("high_res") &&
+                                shapesCompatible(
+                                    (encOutputInfo[it]?.info as? TensorInfo)?.shape ?: longArrayOf(),
+                                    decoderSpec.embeddingInputs[decName]?.shape ?: longArrayOf()
+                                )
+                        }
                     else -> null
                 }
             if (matched != null) {
@@ -1037,7 +1258,10 @@ class SmartSegmenter(
         return if (result.size == decEmbKeys.size) result else null
     }
 
-    private fun inspectCustomGraph(session: OrtSession): Pair<CustomOnnxSpec?, String?> {
+    private fun inspectCustomGraph(
+        session: OrtSession,
+        fileNameHint: String = ""
+    ): Pair<CustomOnnxSpec?, String?> {
         val inputMap = session.inputInfo
         val outputMap = session.outputInfo
         if (inputMap.isEmpty() || outputMap.isEmpty()) {
@@ -1059,15 +1283,19 @@ class SmartSegmenter(
             return null to "Standalone decoder ONNX detected. Import the full .zip containing both encoder + decoder ONNX files."
         }
 
-        // Locate 4D RGB image input tensor
-        val imageEntry = inputTensors.entries.firstOrNull { (name, ti) ->
+        // Locate 4D RGB image input tensor (supports standard names plus single-4D inputs like "src", "img", "input.1")
+        val fourDTensors = inputTensors.entries.filter { (_, ti) -> ti.shape.size == 4 }
+        val imageEntry = fourDTensors.firstOrNull { (name, ti) ->
             val lower = name.lowercase()
             val s = ti.shape
-            s.size == 4 &&
-                !lower.contains("mask") &&
+            !lower.contains("mask") &&
                 !lower.contains("embed") &&
                 (s[1] == 3L || s[3] == 3L || (s[1] <= 0L && s[3] <= 0L) ||
-                    lower.contains("image") || lower.contains("pixel") || lower == "x" || lower.contains("input"))
+                    lower.contains("image") || lower.contains("pixel") || lower == "x" ||
+                    lower.contains("input") || lower == "src" || lower == "img" || lower == "data")
+        } ?: fourDTensors.singleOrNull { (name, _) ->
+            val l = name.lowercase()
+            !l.contains("mask") && !l.contains("embed")
         } ?: return null to "No 4D RGB image input tensor found. Import a unified .onnx or a .zip encoder+decoder pair."
 
         val imageName = imageEntry.key
@@ -1082,8 +1310,7 @@ class SmartSegmenter(
         val isNchw = !(imgShape[3] == 3L && imgShape[1] != 3L)
         val rawH = if (isNchw) imgShape[2] else imgShape[1]
         val rawW = if (isNchw) imgShape[3] else imgShape[2]
-        val inputH = if (rawH in 16L..2048L) rawH.toInt() else 1024
-        val inputW = if (rawW in 16L..2048L) rawW.toInt() else 1024
+        val isDynamicSpatial = (rawH <= 0L || rawW <= 0L)
 
         var coordsName: String? = null
         var coordsType: OnnxJavaType? = null
@@ -1134,7 +1361,7 @@ class SmartSegmenter(
                     hasMaskType = ti.type
                     hasMaskRank = ti.shape.size
                 }
-                lower in setOf("orig_im_size", "im_size", "original_size") -> {
+                lower in setOf("orig_im_size", "im_size", "original_size", "image_size", "orig_size") -> {
                     origSizeName = name
                     origSizeType = ti.type
                     origSizeRank = ti.shape.size
@@ -1147,10 +1374,14 @@ class SmartSegmenter(
             return null to "Unsupported ONNX input tensor(s): ${unrecognizedInputs.joinToString(", ")}."
         }
 
-        // Locate mask output tensor and optional IoU score output tensor
-        var maskOutName: String? = null
+        val hasPromptInputs = coordsName != null || boxesName != null
+        val dynDefault = if (hasPromptInputs) 1024 else 512
+        val inputH = if (rawH in 16L..2048L) rawH.toInt() else dynDefault
+        val inputW = if (rawW in 16L..2048L) rawW.toInt() else dynDefault
+
+        // Locate mask output candidates and optional IoU score output tensor
+        val maskCandidates = mutableListOf<Pair<String, Int>>()
         var scoreOutName: String? = null
-        var bestMaskScore = -1
 
         for ((name, node) in outputMap) {
             val ti = node.info as? TensorInfo ?: continue
@@ -1160,34 +1391,50 @@ class SmartSegmenter(
                 (shape.size == 1 && shape[0] in 1L..8L && (lower.contains("iou") || lower.contains("score")))
             ) {
                 if (scoreOutName == null) scoreOutName = name
+                continue
             }
 
             val isValidMaskTensor = when (shape.size) {
-                4 -> shape[1] <= 16L
-                3 -> shape[0] <= 16L
+                4 -> shape[1] in 1L..16L || shape[3] in 1L..16L || (shape[1] <= 0L && shape[3] <= 0L)
+                3 -> shape[0] in 1L..16L || shape[2] in 1L..16L
                 2 -> (shape[0] >= 16L || shape[0] <= 0L) && (shape[1] >= 16L || shape[1] <= 0L)
                 else -> false
             }
             if (isValidMaskTensor) {
                 var priority = 1
                 if (lower.contains("mask") || lower.contains("alpha") || lower.contains("matte") || lower.contains("pred")) priority += 5
-                if (lower.contains("high_res") || lower == "masks") priority += 3
+                if (lower.contains("high_res") || lower == "masks" || lower == "output" || lower == "output_image") priority += 3
                 if (shape.size == 4) priority += 2
-                if (priority > bestMaskScore) {
-                    bestMaskScore = priority
-                    maskOutName = name
-                }
+                maskCandidates.add(name to priority)
             }
         }
 
-        if (maskOutName == null) {
+        if (maskCandidates.isEmpty()) {
             return null to "Standalone encoder ONNX detected (no mask output tensor). Import the .zip containing both encoder + decoder ONNX files."
         }
+
+        val orderedCandidates = maskCandidates.map { it.first }
+        val defaultProfile = CustomOnnxModelAdapter.detectDefaultSingleProfile(
+            fileNameHint = fileNameHint,
+            hasPromptInputs = hasPromptInputs,
+            isNchw = isNchw,
+            isDynamicSpatial = isDynamicSpatial,
+            inputW = inputW,
+            inputH = inputH,
+            imageInputType = imageInfo.type,
+            outputCount = orderedCandidates.size
+        )
+        val defaultMaskOut = CustomOnnxModelAdapter.pickOutputHeadName(
+            candidates = orderedCandidates,
+            profile = defaultProfile,
+            defaultHeadMode = defaultProfile.outputHeadMode
+        )
 
         return CustomOnnxSpec(
             imageInputName = imageName,
             imageInputType = imageInfo.type,
             isNchw = isNchw,
+            isDynamicSpatial = isDynamicSpatial,
             inputW = inputW,
             inputH = inputH,
             coordsInputName = coordsName,
@@ -1207,8 +1454,10 @@ class SmartSegmenter(
             origSizeInputName = origSizeName,
             origSizeInputType = origSizeType,
             origSizeRank = origSizeRank,
-            maskOutputName = maskOutName,
-            scoreOutputName = scoreOutName
+            maskOutputName = defaultMaskOut,
+            maskOutputCandidates = orderedCandidates,
+            scoreOutputName = scoreOutName,
+            defaultProfile = defaultProfile
         ) to null
     }
 
@@ -1266,6 +1515,51 @@ class SmartSegmenter(
         }
 
         return SamPromptOptions(boxes = mappedBoxes, points = mappedPoints)
+    }
+
+    private fun sampleRawMaskCover(rawMask: MaskResult, dw: Int, dh: Int): FloatArray {
+        val sw = rawMask.width.coerceAtLeast(1)
+        val sh = rawMask.height.coerceAtLeast(1)
+        if (sw == dw && sh == dh && rawMask.data.size >= dw * dh) return rawMask.data
+        val swF = sw.toFloat()
+        val shF = sh.toFloat()
+        val dwF = dw.toFloat()
+        val dhF = dh.toFloat()
+        val scale = max(dwF / swF, dhF / shF)
+        val drawnW = swF * scale
+        val drawnH = shF * scale
+        val offX = (dwF - drawnW) * 0.5f
+        val offY = (dhF - drawnH) * 0.5f
+
+        val out = FloatArray(dw * dh)
+        val src = rawMask.data
+        for (dy in 0 until dh) {
+            val ny = ((dy + 0.5f - offY) / drawnH).coerceIn(0f, 1f)
+            val sy = ny * (sh - 1)
+            val y0 = sy.toInt().coerceIn(0, sh - 1)
+            val y1 = min(y0 + 1, sh - 1)
+            val wy = sy - y0
+            val row0 = y0 * sw
+            val row1 = y1 * sw
+            val outRow = dy * dw
+
+            for (dx in 0 until dw) {
+                val nx = ((dx + 0.5f - offX) / drawnW).coerceIn(0f, 1f)
+                val sx = nx * (sw - 1)
+                val x0 = sx.toInt().coerceIn(0, sw - 1)
+                val x1 = min(x0 + 1, sw - 1)
+                val wx = sx - x0
+
+                val v00 = src.getOrElse(row0 + x0) { 0f }
+                val v10 = src.getOrElse(row0 + x1) { 0f }
+                val v01 = src.getOrElse(row1 + x0) { 0f }
+                val v11 = src.getOrElse(row1 + x1) { 0f }
+                val top = v00 + (v10 - v00) * wx
+                val bot = v01 + (v11 - v01) * wx
+                out[outRow + dx] = (top + (bot - top) * wy).coerceIn(0f, 1f)
+            }
+        }
+        return out
     }
 
     /**
@@ -1440,8 +1734,8 @@ class SmartSegmenter(
     }
 
     /**
-     * Tier 2 Step 2 & 3: Routes dynamically to optional Custom Slot 1 (Photo Detail) or
-     * Slot 2 (Video Tracking) with zero-RAM mutual exclusion, falling back seamlessly to
+     * Tier 2 Step 2 & 3: Routes dynamically to optional Custom Slot 1 (1-Stage Universal Matte OR 2-Part SAM)
+     * or Slot 2 (Video Tracking) with zero-RAM mutual exclusion, falling back seamlessly to
      * built-in EdgeSAM ONNX -> Tier 1 MediaPipe if empty or on failure.
      */
     suspend fun getSamMask(
@@ -1462,9 +1756,32 @@ class SmartSegmenter(
 
         val activeCustomPath = if (isImage) customPhotoModelPath else customVideoModelPath
         val activeDecoderPath = if (isImage) customPhotoDecoderPath else customVideoDecoderPath
+        val activeProfile = if (isImage) customPhotoProfile else customVideoProfile
         val customModelSig = computeCustomModelSignature(activeCustomPath, activeDecoderPath, isImage)
-
+        val profileSig = activeProfile.signatureHash()
+        val rawSourceHash = computeBitmapHash(source)
         val hasExplicitPrompts = promptOpts.boxes.isNotEmpty() || promptOpts.points.isNotEmpty()
+
+        // 1-Stage Direct Matting fast path (BiRefNet-Lite, RMBG-1.4/2.0, IS-Net, U2-Net, MODNet, InSPyReNet):
+        // Skips EfficientDet + MediaPipe 128x128 completely and caches base alpha matte per rawSourceHash.
+        if (customModelSig != 0 && activeDecoderPath.isNullOrBlank() && activeProfile.isDirectMatting()) {
+            val fastMatte = runDirectMattingFastPath(
+                source = source,
+                rawSourceHash = rawSourceHash,
+                customModelSig = customModelSig,
+                profileSig = profileSig,
+                activeProfile = activeProfile,
+                promptOpts = promptOpts,
+                hasExplicitPrompts = hasExplicitPrompts,
+                pins = pins,
+                tSec = tSec,
+                outW = w,
+                outH = h,
+                isImage = isImage
+            )
+            if (fastMatte != null) return@withContext fastMatte
+        }
+
         val workBmp = createCoverBitmap(source, w, h)
         var needMediaPipeFallback = false
 
@@ -1530,9 +1847,10 @@ class SmartSegmenter(
 
             val frameHash = computeBitmapHash(workBmp)
             val promptSig = buildPromptSignature(finalPrompts)
+            val samCacheModelSig = if (customModelSig != 0) customModelSig * 31 + profileSig else 0
 
             if (customModelSig != 0) {
-                maskCache.getSamMask(frameHash, w, h, promptSig, pinSig, customModelSig)?.let { cachedCustom ->
+                maskCache.getSamMask(frameHash, w, h, promptSig, pinSig, samCacheModelSig)?.let { cachedCustom ->
                     return@withContext cachedCustom
                 }
             } else {
@@ -1549,18 +1867,20 @@ class SmartSegmenter(
 
                 // Attempt Custom Slot first when configured for this media type (Photo vs Video)
                 if (customModelSig != 0) {
-                    maskCache.getSamMask(frameHash, w, h, promptSig, pinSig, customModelSig)?.let { cachedCustom ->
+                    maskCache.getSamMask(frameHash, w, h, promptSig, pinSig, samCacheModelSig)?.let { cachedCustom ->
                         return@withLock cachedCustom
                     }
 
                     val customSlot = ensureCustomSessionLocked(isImage)
                     if (customSlot != null) {
                         val customStartMs = SystemClock.elapsedRealtime()
+                        val currentProfile = if (isImage) customPhotoProfile else customVideoProfile
                         val customMask = runCatching {
                             when (customSlot) {
                                 is ActiveCustomSlot.Single -> runCustomOnnxMaskLocked(
                                     session = customSlot.session,
                                     spec = customSlot.spec,
+                                    profile = currentProfile,
                                     workBmp = workBmp,
                                     finalPrompts = finalPrompts,
                                     trackedPins = trackedPins,
@@ -1571,6 +1891,7 @@ class SmartSegmenter(
                                 )
                                 is ActiveCustomSlot.Pair -> runCustomPairMaskLocked(
                                     bundle = customSlot.bundle,
+                                    profile = currentProfile,
                                     workBmp = workBmp,
                                     frameHash = frameHash,
                                     modelSig = customModelSig,
@@ -1597,7 +1918,7 @@ class SmartSegmenter(
                             if (trackedPins.isNotEmpty()) {
                                 refined = MaskPatchTracker.applyColorAwareRefinement(refined, workBmp, trackedPins)
                             }
-                            maskCache.putSamMask(frameHash, promptSig, refined, pinSig, customModelSig)
+                            maskCache.putSamMask(frameHash, promptSig, refined, pinSig, samCacheModelSig)
                             return@withLock refined
                         }
                     }
@@ -1657,6 +1978,111 @@ class SmartSegmenter(
             return@withContext getMediaPipeMask(source, w, h, pins, tSec)
         }
         MaskResult(w, h, FloatArray(w * h))
+    }
+
+    private suspend fun runDirectMattingFastPath(
+        source: Bitmap,
+        rawSourceHash: Int,
+        customModelSig: Int,
+        profileSig: Int,
+        activeProfile: CustomVisionSlotProfile,
+        promptOpts: SamPromptOptions,
+        hasExplicitPrompts: Boolean,
+        pins: List<MaskCorrectionPin>,
+        tSec: Float,
+        outW: Int,
+        outH: Int,
+        isImage: Boolean
+    ): MaskResult? {
+        var rawMatte = maskCache.getRawAlphaMask(rawSourceHash, customModelSig, profileSig)
+        if (rawMatte == null) {
+            rawMatte = inferMutex.withLock {
+                maskCache.getRawAlphaMask(rawSourceHash, customModelSig, profileSig)?.let { return@withLock it }
+
+                val slot = ensureCustomSessionLocked(isImage) as? ActiveCustomSlot.Single ?: return@withLock null
+                if (slot.spec.hasPromptInputs) return@withLock null
+
+                val startMs = SystemClock.elapsedRealtime()
+                val baseMaxEdge = 768
+                val srcAspect = source.width.toFloat() / source.height.coerceAtLeast(1).toFloat()
+                val rawOutW: Int
+                val rawOutH: Int
+                if (srcAspect >= 1f) {
+                    rawOutW = min(source.width, baseMaxEdge).coerceAtLeast(64)
+                    rawOutH = (rawOutW / srcAspect).roundToInt().coerceAtLeast(64)
+                } else {
+                    rawOutH = min(source.height, baseMaxEdge).coerceAtLeast(64)
+                    rawOutW = (rawOutH * srcAspect).roundToInt().coerceAtLeast(64)
+                }
+
+                val computed = runCatching {
+                    runCustomOnnxMaskLocked(
+                        session = slot.session,
+                        spec = slot.spec,
+                        profile = activeProfile,
+                        workBmp = source,
+                        finalPrompts = SamPromptOptions(),
+                        trackedPins = emptyList(),
+                        outW = rawOutW,
+                        outH = rawOutH,
+                        tSec = tSec,
+                        isImage = isImage
+                    )
+                }.getOrElse { err ->
+                    onLog("Custom 1-stage inference failed (${err.message}); falling back to EdgeSAM.")
+                    initMutex.withLock {
+                        if (isImage) closeCustomPhotoSessionLocked() else closeCustomVideoSessionLocked()
+                    }
+                    null
+                } ?: return@withLock null
+
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                onLog("Slot ${if (isImage) 1 else 2} 1-Stage Matte (${rawOutW}x${rawOutH}) completed in ${elapsed}ms")
+                maskCache.putRawAlphaMask(rawSourceHash, customModelSig, profileSig, computed)
+                computed
+            } ?: return null
+        }
+
+        val sampledData = sampleRawMaskCover(rawMatte, outW, outH)
+        var resultMask = MaskResult(outW, outH, sampledData)
+
+        if (hasExplicitPrompts && promptOpts.boxes.isNotEmpty()) {
+            val mapped = mapPromptsToCover(promptOpts, source.width, source.height, outW, outH)
+            if (mapped.boxes.isNotEmpty() && mapped.boxes[0].size >= 4) {
+                val b = mapped.boxes[0]
+                if (b[2] * b[3] < 0.72f) {
+                    val pad = 0.06f
+                    val x0 = ((b[0] - pad).coerceIn(0f, 1f) * outW).roundToInt().coerceIn(0, outW)
+                    val y0 = ((b[1] - pad).coerceIn(0f, 1f) * outH).roundToInt().coerceIn(0, outH)
+                    val x1 = ((b[0] + b[2] + pad).coerceIn(0f, 1f) * outW).roundToInt().coerceIn(0, outW)
+                    val y1 = ((b[1] + b[3] + pad).coerceIn(0f, 1f) * outH).roundToInt().coerceIn(0, outH)
+                    val gated = resultMask.data
+                    for (py in 0 until outH) {
+                        val row = py * outW
+                        if (py < y0 || py >= y1) {
+                            for (px in 0 until outW) gated[row + px] = 0f
+                        } else {
+                            for (px in 0 until outW) {
+                                if (px < x0 || px >= x1) gated[row + px] = 0f
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pins.isNotEmpty()) {
+            val workBmp = createCoverBitmap(source, outW, outH)
+            try {
+                val trackedPins = MaskPatchTracker.resolveActivePins(pins, workBmp, null, tSec)
+                if (trackedPins.isNotEmpty()) {
+                    resultMask = MaskPatchTracker.applyColorAwareRefinement(resultMask, workBmp, trackedPins)
+                }
+            } finally {
+                if (workBmp !== source && !workBmp.isRecycled) workBmp.recycle()
+            }
+        }
+        return resultMask
     }
 
     private fun runBuiltInEdgeSamLocked(
@@ -1873,6 +2299,7 @@ class SmartSegmenter(
 
     private fun runCustomPairMaskLocked(
         bundle: CustomPairBundle,
+        profile: CustomVisionSlotProfile,
         workBmp: Bitmap,
         frameHash: Int,
         modelSig: Int,
@@ -1889,28 +2316,33 @@ class SmartSegmenter(
 
         val isRank3Preprocess = (encSpec.imageRank == 3 && encSpec.isDynamicSpatial)
         val isPreprocess = encSpec.isPreprocessWrapper || isRank3Preprocess
-        val inW = if (isRank3Preprocess) workBmp.width else encSpec.inputW
-        val inH = if (isRank3Preprocess) workBmp.height else encSpec.inputH
+        val (inW, inH) = if (isRank3Preprocess) {
+            workBmp.width to workBmp.height
+        } else {
+            CustomOnnxModelAdapter.resolveTargetInputDims(
+                baseW = encSpec.inputW,
+                baseH = encSpec.inputH,
+                isDynamicSpatial = encSpec.isDynamicSpatial,
+                cap = profile.inputSizeCap
+            )
+        }
 
         val scale1024 = 1024f / max(workBmp.width, workBmp.height).coerceAtLeast(1).toFloat()
+        val (validW, validH) = if (isRank3Preprocess) {
+            workBmp.width to workBmp.height
+        } else {
+            CustomOnnxModelAdapter.computeLetterboxSize(workBmp.width, workBmp.height, inW, inH)
+        }
         val promptSpaceW = if (isRank3Preprocess) {
             (workBmp.width * scale1024).roundToInt().coerceIn(1, 1024)
-        } else if (isPreprocess) {
-            inW
         } else {
-            val sc = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
-            (workBmp.width * sc).roundToInt().coerceIn(1, inW)
+            validW
         }
         val promptSpaceH = if (isRank3Preprocess) {
             (workBmp.height * scale1024).roundToInt().coerceIn(1, 1024)
-        } else if (isPreprocess) {
-            inH
         } else {
-            val sc = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
-            (workBmp.height * sc).roundToInt().coerceIn(1, inH)
+            validH
         }
-        val validW = if (isPreprocess) inW else promptSpaceW
-        val validH = if (isPreprocess) inH else promptSpaceH
 
         // 1. Reuse cached encoder output bundle on same frame (e.g., instant Step 3 mask pin tweaks)
         val cachedPair = lastCustomPairEmbedding?.takeIf {
@@ -1924,12 +2356,6 @@ class SmartSegmenter(
             if (isRank3Preprocess) {
                 prepBmp = workBmp
                 shouldRecyclePrep = false
-            } else if (isPreprocess) {
-                val bmp = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bmp)
-                canvas.drawBitmap(workBmp, Rect(0, 0, workBmp.width, workBmp.height), Rect(0, 0, inW, inH), samScalePaint)
-                prepBmp = bmp
-                shouldRecyclePrep = true
             } else if (inW == 1024 && inH == 1024) {
                 val bmp = samScaled1024Bmp?.takeIf { !it.isRecycled }
                     ?: Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888).also {
@@ -1961,6 +2387,11 @@ class SmartSegmenter(
             prepBmp.getPixels(pixels, 0, inW, 0, 0, inW, inH)
             if (shouldRecyclePrep && !prepBmp.isRecycled) prepBmp.recycle()
 
+            val effectiveNorm = CustomOnnxModelAdapter.resolveEffectiveNorm(
+                profile = profile,
+                defaultNorm = bundle.defaultProfile.normPreset,
+                raw255Default = isPreprocess
+            )
             val imgTensor = createImageTensor(
                 env = env,
                 pixels = pixels,
@@ -1971,7 +2402,8 @@ class SmartSegmenter(
                 isNchw = encSpec.isNchw,
                 type = encSpec.imageInputType,
                 rank = encSpec.imageRank,
-                raw255Float = isPreprocess
+                normPreset = effectiveNorm,
+                raw255Float = isPreprocess && profile.normPreset == CustomNormPreset.AUTO
             )
             val encCreated = mutableListOf<OnnxTensor>(imgTensor)
             val encInputs = mutableMapOf<String, OnnxTensor>(encSpec.imageInputName to imgTensor)
@@ -2110,8 +2542,8 @@ class SmartSegmenter(
 
             if (decSpec.origSizeInputName != null && decSpec.origSizeInputType != null) {
                 val sizeShape = if (decSpec.origSizeRank == 2) longArrayOf(1, 2) else longArrayOf(2)
-                val origH = if (isPreprocess) inH.toFloat() else outH.toFloat()
-                val origW = if (isPreprocess) inW.toFloat() else outW.toFloat()
+                val origH = if (isPreprocess && !isRank3Preprocess) inH.toFloat() else outH.toFloat()
+                val origW = if (isPreprocess && !isRank3Preprocess) inW.toFloat() else outW.toFloat()
                 val sTensor = createNumericTensor(env, floatArrayOf(origH, origW), sizeShape, decSpec.origSizeInputType)
                 decInputs[decSpec.origSizeInputName] = sTensor
                 createdTensors.add(sTensor)
@@ -2119,10 +2551,15 @@ class SmartSegmenter(
 
             val refGridW = if (isRank3Preprocess) 1024 else inW
             val refGridH = if (isRank3Preprocess) 1024 else inH
+            val chosenMaskOut = CustomOnnxModelAdapter.pickOutputHeadName(
+                candidates = decSpec.maskOutputCandidates,
+                profile = profile,
+                defaultHeadMode = bundle.defaultProfile.outputHeadMode
+            )
             bundle.decoderSession.run(decInputs).use { decRes ->
                 return extractMaskFromOrtResults(
                     results = decRes,
-                    maskOutputName = decSpec.maskOutputName,
+                    maskOutputName = chosenMaskOut,
                     scoreOutputName = decSpec.scoreOutputName,
                     finalPrompts = finalPrompts,
                     validW = promptSpaceW,
@@ -2131,9 +2568,11 @@ class SmartSegmenter(
                     inH = refGridH,
                     outW = outW,
                     outH = outH,
-                    useAspectPadding = !isPreprocess,
+                    useAspectPadding = true,
                     persistVideoMask = (!isImage && decSpec.maskInputName != null),
-                    tSec = tSec
+                    tSec = tSec,
+                    activationMode = CustomOnnxModelAdapter.resolveEffectiveActivation(profile, bundle.defaultProfile.activationMode),
+                    invertMask = profile.invertMask
                 )
             }
         } finally {
@@ -2144,6 +2583,7 @@ class SmartSegmenter(
     private fun runCustomOnnxMaskLocked(
         session: OrtSession,
         spec: CustomOnnxSpec,
+        profile: CustomVisionSlotProfile,
         workBmp: Bitmap,
         finalPrompts: SamPromptOptions,
         trackedPins: List<TrackedPinState>,
@@ -2153,20 +2593,14 @@ class SmartSegmenter(
         isImage: Boolean
     ): MaskResult? {
         val env = ortEnv ?: return null
-        val inW = spec.inputW
-        val inH = spec.inputH
-        val useAspectPadding = spec.hasPromptInputs
-
-        val validW: Int
-        val validH: Int
-        if (useAspectPadding) {
-            val scale = min(inW.toFloat() / workBmp.width.coerceAtLeast(1), inH.toFloat() / workBmp.height.coerceAtLeast(1))
-            validW = (workBmp.width * scale).roundToInt().coerceIn(1, inW)
-            validH = (workBmp.height * scale).roundToInt().coerceIn(1, inH)
-        } else {
-            validW = inW
-            validH = inH
-        }
+        val (inW, inH) = CustomOnnxModelAdapter.resolveTargetInputDims(
+            baseW = spec.inputW,
+            baseH = spec.inputH,
+            isDynamicSpatial = spec.isDynamicSpatial,
+            cap = profile.inputSizeCap
+        )
+        val useAspectPadding = true
+        val (validW, validH) = CustomOnnxModelAdapter.computeLetterboxSize(workBmp.width, workBmp.height, inW, inH)
 
         val prepBmp: Bitmap
         val shouldRecyclePrep: Boolean
@@ -2202,6 +2636,11 @@ class SmartSegmenter(
             }
             prepBmp.getPixels(pixels, 0, inW, 0, 0, inW, inH)
 
+            val effectiveNorm = CustomOnnxModelAdapter.resolveEffectiveNorm(
+                profile = profile,
+                defaultNorm = spec.defaultProfile.normPreset,
+                raw255Default = false
+            )
             val inputs = mutableMapOf<String, OnnxTensor>()
             val imgTensor = createImageTensor(
                 env = env,
@@ -2213,6 +2652,7 @@ class SmartSegmenter(
                 isNchw = spec.isNchw,
                 type = spec.imageInputType,
                 rank = 4,
+                normPreset = effectiveNorm,
                 raw255Float = false
             )
             inputs[spec.imageInputName] = imgTensor
@@ -2345,10 +2785,16 @@ class SmartSegmenter(
                 createdTensors.add(sTensor)
             }
 
+            val chosenMaskOut = CustomOnnxModelAdapter.pickOutputHeadName(
+                candidates = spec.maskOutputCandidates,
+                profile = profile,
+                defaultHeadMode = spec.defaultProfile.outputHeadMode
+            )
+
             session.run(inputs).use { results ->
                 return extractMaskFromOrtResults(
                     results = results,
-                    maskOutputName = spec.maskOutputName,
+                    maskOutputName = chosenMaskOut,
                     scoreOutputName = spec.scoreOutputName,
                     finalPrompts = finalPrompts,
                     validW = validW,
@@ -2359,7 +2805,9 @@ class SmartSegmenter(
                     outH = outH,
                     useAspectPadding = useAspectPadding,
                     persistVideoMask = (!isImage && spec.maskInputName != null),
-                    tSec = tSec
+                    tSec = tSec,
+                    activationMode = CustomOnnxModelAdapter.resolveEffectiveActivation(profile, spec.defaultProfile.activationMode),
+                    invertMask = profile.invertMask
                 )
             }
         } finally {
@@ -2381,7 +2829,9 @@ class SmartSegmenter(
         outH: Int,
         useAspectPadding: Boolean,
         persistVideoMask: Boolean,
-        tSec: Float
+        tSec: Float,
+        activationMode: CustomActivationMode = CustomActivationMode.AUTO,
+        invertMask: Boolean = false
     ): MaskResult? {
         val outRaw = results.get(maskOutputName).orElse(null) as? OnnxTensor
             ?: (results[0] as? OnnxTensor)
@@ -2428,27 +2878,23 @@ class SmartSegmenter(
         val planeSize = mh * mw
         if (rawFloats.size < planeSize) return null
 
-        val alreadyOutputSize = (mw == outW && mh == outH)
+        val alreadyOutputSize = (mw == outW && mh == outH && validW == inW && validH == inH)
         val mwValid = if (alreadyOutputSize || !useAspectPadding) {
             mw
         } else {
-            ((mw.toFloat() * validW) / inW.toFloat()).roundToInt().coerceIn(1, mw)
+            ((mw.toFloat() * validW) / inW.coerceAtLeast(1).toFloat()).roundToInt().coerceIn(1, mw)
         }
         val mhValid = if (alreadyOutputSize || !useAspectPadding) {
             mh
         } else {
-            ((mh.toFloat() * validH) / inH.toFloat()).roundToInt().coerceIn(1, mh)
+            ((mh.toFloat() * validH) / inH.coerceAtLeast(1).toFloat()).roundToInt().coerceIn(1, mh)
         }
 
-        var minVal = Float.MAX_VALUE
-        var maxVal = -Float.MAX_VALUE
-        val sampleCount = min(rawFloats.size, planeSize)
-        for (i in 0 until sampleCount) {
-            val v = rawFloats[i]
-            if (v < minVal) minVal = v
-            if (v > maxVal) maxVal = v
+        val treatAsLogits = when (activationMode) {
+            CustomActivationMode.FORCE_SIGMOID -> true
+            CustomActivationMode.ALREADY_PROBABILITY -> false
+            CustomActivationMode.AUTO -> CustomOnnxModelAdapter.shouldTreatAsLogits(rawFloats, planeSize)
         }
-        val treatAsLogits = (minVal < -0.05f || maxVal > 1.05f)
 
         val pickedIdx = if (numMasks > 1) {
             if (treatAsLogits) {
@@ -2476,11 +2922,12 @@ class SmartSegmenter(
             val dstRow = cy * mwValid
             for (cx in 0 until mwValid) {
                 val v = rawFloats.getOrElse(srcRow + cx) { -10f }
-                croppedProb[dstRow + cx] = if (treatAsLogits) {
+                val prob = if (treatAsLogits) {
                     (1.0f / (1.0f + exp(-v))).coerceIn(0f, 1f)
                 } else {
                     v.coerceIn(0f, 1f)
                 }
+                croppedProb[dstRow + cx] = if (invertMask) (1.0f - prob) else prob
             }
         }
 
@@ -2513,6 +2960,7 @@ class SmartSegmenter(
         isNchw: Boolean,
         type: OnnxJavaType,
         rank: Int = 4,
+        normPreset: CustomNormPreset = CustomNormPreset.IMAGENET,
         raw255Float: Boolean = false
     ): OnnxTensor {
         val plane = inW * inH
@@ -2562,18 +3010,22 @@ class SmartSegmenter(
             return OnnxTensor.createTensor(env, bb, shape, OnnxJavaType.UINT8)
         }
 
-        val floatData = if (rank == 4 && !raw255Float && isNchw && inW == 1024 && inH == 1024 && type == OnnxJavaType.FLOAT) {
+        val effectivePreset = if (raw255Float) CustomNormPreset.SAM_RAW_255 else normPreset
+        val floatData = if (rank == 4 && !raw255Float && effectivePreset == CustomNormPreset.IMAGENET &&
+            isNchw && inW == 1024 && inH == 1024 && type == OnnxJavaType.FLOAT
+        ) {
             samTensorData1024 ?: FloatArray(3 * plane).also { samTensorData1024 = it }
         } else {
             FloatArray(3 * plane)
         }
 
-        val invR = if (raw255Float) 1f else (1f / 58.395f)
-        val invG = if (raw255Float) 1f else (1f / 57.12f)
-        val invB = if (raw255Float) 1f else (1f / 57.375f)
-        val meanR = if (raw255Float) 0f else 123.675f
-        val meanG = if (raw255Float) 0f else 116.28f
-        val meanB = if (raw255Float) 0f else 103.53f
+        val constants = CustomOnnxModelAdapter.normConstants(effectivePreset, raw255 = raw255Float)
+        val meanR = constants[0]
+        val meanG = constants[1]
+        val meanB = constants[2]
+        val invR = constants[3]
+        val invG = constants[4]
+        val invB = constants[5]
 
         if (isNchw) {
             for (py in 0 until inH) {
@@ -2686,6 +3138,17 @@ class SmartSegmenter(
                 }
                 out
             }
+            OnnxJavaType.FLOAT16 -> {
+                val sb = tensor.shortBuffer
+                    ?: tensor.byteBuffer?.order(ByteOrder.nativeOrder())?.asShortBuffer()
+                    ?: return null
+                val out = FloatArray(sb.remaining())
+                var idx = 0
+                while (sb.hasRemaining()) {
+                    out[idx++] = CustomOnnxModelAdapter.float16ToFloat(sb.get())
+                }
+                out
+            }
             else -> {
                 val fb = tensor.floatBuffer ?: return null
                 val out = FloatArray(fb.remaining())
@@ -2695,25 +3158,7 @@ class SmartSegmenter(
         }
     }
 
-    private fun floatToFloat16(value: Float): Short {
-        val bits = java.lang.Float.floatToRawIntBits(value)
-        val sign = (bits ushr 16) and 0x8000
-        val exp = ((bits ushr 23) and 0xFF) - 127 + 15
-        var mant = bits and 0x7FFFFF
-        return when {
-            exp <= 0 -> {
-                if (exp < -10) sign.toShort()
-                else {
-                    mant = mant or 0x800000
-                    val shift = 14 - exp
-                    val halfMant = mant ushr shift
-                    (sign or halfMant).toShort()
-                }
-            }
-            exp >= 31 -> (sign or 0x7C00).toShort()
-            else -> (sign or (exp shl 10) or (mant ushr 13)).toShort()
-        }
-    }
+    private fun floatToFloat16(value: Float): Short = CustomOnnxModelAdapter.floatToFloat16(value)
 
     private fun computeCustomModelSignature(path: String?, decoderPath: String?, isImage: Boolean): Int {
         if (path.isNullOrBlank()) return 0
@@ -2735,7 +3180,8 @@ class SmartSegmenter(
 
     /**
      * Ranks EdgeSAM's candidate decoder masks [0..numMasks-1] by IoU score combined with prompt-box
-     * coverage consistency, preventing small sub-part masks (e.g., face-only or half-head) or spills.
+     * coverage consistency, preventing small sub-part masks (e.g., face-only or half-head),
+     * oversized wall-fill masks (>90% fill), or spills.
      */
     private fun selectBestWholeObjectMaskIdx(
         allLogits: FloatArray,
@@ -2799,7 +3245,10 @@ class SmartSegmenter(
             if (boxFill < 0.22f && baseScore >= maxScore - 0.18f) {
                 rank -= 0.35f
             } else if (baseScore >= maxScore - 0.15f) {
-                rank += 0.15f * boxFill.coerceAtMost(0.85f)
+                rank += 0.12f * min(boxFill, 0.72f)
+            }
+            if (boxFill > 0.90f) {
+                rank -= (boxFill - 0.90f) * 1.4f
             }
             if (outSpill > 0.45f) {
                 rank -= 0.25f
@@ -2942,7 +3391,8 @@ class SmartSegmenter(
         mask: MaskResult,
         feather: Float = 0.45f,
         hardEdge: Boolean = false,
-        threshold: Float = 0.5f
+        threshold: Float = 0.5f,
+        preserveSoftAlpha: Boolean = false
     ): Bitmap {
         val w = mask.width
         val h = mask.height
@@ -2957,10 +3407,10 @@ class SmartSegmenter(
 
         for (i in pixels.indices) {
             val conf = data.getOrElse(i) { 0f }
-            val alpha = if (hardEdge || feather <= 0f) {
-                if (conf >= threshold) 1f else 0f
-            } else {
-                if (conf > feather) min(1f, (conf - feather) / denom) else 0f
+            val alpha = when {
+                hardEdge || feather <= 0f -> if (conf >= threshold) 1f else 0f
+                preserveSoftAlpha -> if (conf <= 0.015f) 0f else conf.coerceIn(0f, 1f)
+                else -> if (conf > feather) min(1f, (conf - feather) / denom) else 0f
             }
             val a = (255f * alpha).roundToInt().coerceIn(0, 255)
             pixels[i] = (pixels[i] and 0x00FFFFFF) or (a shl 24)
