@@ -343,7 +343,7 @@ class CustomOnnxModelAdapter {
                 origSizeInputType = origSizeType,
                 origSizeRank = origSizeRank,
                 maskOutputCandidates = orderedNames,
-                scoreOutputName = scoreOutName,
+                scoreOutputName = scoreOutputName,
                 defaultProfile = defaultProfile
             )
         )
@@ -884,7 +884,6 @@ class CustomOnnxModelAdapter {
             } else {
                 val bmp = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bmp)
-                canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(
                     workBmp,
                     Rect(0, 0, workBmp.width, workBmp.height),
@@ -961,40 +960,118 @@ class CustomOnnxModelAdapter {
                 createdTensors.add(tensor)
             }
 
-            val origHForDecoder = if (isPreprocess && !isRank3Preprocess) inH else outH
-            val origWForDecoder = if (isPreprocess && !isRank3Preprocess) inW else outW
-            attachPromptTensors(
-                env = env,
-                inputs = decInputs,
-                createdTensors = createdTensors,
-                coordsInputName = decSpec.coordsInputName,
-                coordsInputType = decSpec.coordsInputType,
-                labelsInputName = decSpec.labelsInputName,
-                labelsInputType = decSpec.labelsInputType,
-                boxesInputName = decSpec.boxesInputName,
-                boxesInputType = decSpec.boxesInputType,
-                boxesRank = decSpec.boxesRank,
-                maskInputName = decSpec.maskInputName,
-                maskInputType = decSpec.maskInputType,
-                maskInputH = decSpec.maskInputH,
-                maskInputW = decSpec.maskInputW,
-                hasMaskInputName = decSpec.hasMaskInputName,
-                hasMaskInputType = decSpec.hasMaskInputType,
-                hasMaskInputRank = decSpec.hasMaskInputRank,
-                origSizeInputName = decSpec.origSizeInputName,
-                origSizeInputType = decSpec.origSizeInputType,
-                origSizeRank = decSpec.origSizeRank,
-                finalPrompts = finalPrompts,
-                trackedPins = trackedPins,
-                promptSpaceW = promptSpaceW,
-                promptSpaceH = promptSpaceH,
-                origOutW = origWForDecoder,
-                origOutH = origHForDecoder,
-                temporalState = temporalState,
-                tSec = tSec,
-                isImage = isImage,
-                resizeMaskFn = resizeMaskFn
-            )
+            val coordsList = mutableListOf<Float>()
+            val labelsList = mutableListOf<Float>()
+            if (decSpec.boxesInputName == null) {
+                for (box in finalPrompts.boxes) {
+                    if (box.size >= 4) {
+                        coordsList.add(box[0].coerceIn(0f, 1f) * promptSpaceW.toFloat())
+                        coordsList.add(box[1].coerceIn(0f, 1f) * promptSpaceH.toFloat())
+                        labelsList.add(2.0f)
+                        coordsList.add((box[0] + box[2]).coerceIn(0f, 1f) * promptSpaceW.toFloat())
+                        coordsList.add((box[1] + box[3]).coerceIn(0f, 1f) * promptSpaceH.toFloat())
+                        labelsList.add(3.0f)
+                    }
+                }
+            }
+            for (pt in finalPrompts.points) {
+                coordsList.add(pt.x.coerceIn(0f, 1f) * promptSpaceW.toFloat())
+                coordsList.add(pt.y.coerceIn(0f, 1f) * promptSpaceH.toFloat())
+                labelsList.add(pt.label.toFloat())
+            }
+            if (decSpec.boxesInputName == null && finalPrompts.boxes.isEmpty() && finalPrompts.points.isNotEmpty()) {
+                coordsList.add(0f); coordsList.add(0f); labelsList.add(-1f)
+            }
+            if (labelsList.isEmpty()) {
+                coordsList.add(promptSpaceW * 0.5f); coordsList.add(promptSpaceH * 0.5f); labelsList.add(1f)
+            }
+
+            val numPts = labelsList.size.coerceAtLeast(1)
+            if (decSpec.coordsInputName != null && decSpec.coordsInputType != null) {
+                val t = createFloatLikeTensor(env, coordsList.toFloatArray(), longArrayOf(1, numPts.toLong(), 2), decSpec.coordsInputType)
+                decInputs[decSpec.coordsInputName] = t
+                createdTensors.add(t)
+            }
+            if (decSpec.labelsInputName != null && decSpec.labelsInputType != null) {
+                val t = createNumericTensor(env, labelsList.toFloatArray(), longArrayOf(1, numPts.toLong()), decSpec.labelsInputType)
+                decInputs[decSpec.labelsInputName] = t
+                createdTensors.add(t)
+            }
+            if (decSpec.boxesInputName != null && decSpec.boxesInputType != null) {
+                val boxVals = if (finalPrompts.boxes.isNotEmpty() && finalPrompts.boxes[0].size >= 4) {
+                    val b = finalPrompts.boxes[0]
+                    floatArrayOf(
+                        b[0].coerceIn(0f, 1f) * promptSpaceW.toFloat(),
+                        b[1].coerceIn(0f, 1f) * promptSpaceH.toFloat(),
+                        (b[0] + b[2]).coerceIn(0f, 1f) * promptSpaceW.toFloat(),
+                        (b[1] + b[3]).coerceIn(0f, 1f) * promptSpaceH.toFloat()
+                    )
+                } else {
+                    floatArrayOf(0f, 0f, promptSpaceW.toFloat(), promptSpaceH.toFloat())
+                }
+                val bShape = if (decSpec.boxesRank == 2) longArrayOf(1, 4) else longArrayOf(1, 1, 4)
+                val t = createFloatLikeTensor(env, boxVals, bShape, decSpec.boxesInputType)
+                decInputs[decSpec.boxesInputName] = t
+                createdTensors.add(t)
+            }
+
+            if (decSpec.maskInputName != null && decSpec.maskInputType != null) {
+                val mhIn = decSpec.maskInputH
+                val mwIn = decSpec.maskInputW
+                val canReusePrevVideoMask = !isImage &&
+                    trackedPins.isEmpty() &&
+                    temporalState != null &&
+                    temporalState.outW == outW &&
+                    temporalState.outH == outH &&
+                    temporalState.frameTimeSec >= 0f &&
+                    tSec >= temporalState.frameTimeSec &&
+                    (tSec - temporalState.frameTimeSec) <= 0.35f
+
+                val maskArr = if (canReusePrevVideoMask && temporalState != null) {
+                    if (temporalState.lowResW == mwIn &&
+                        temporalState.lowResH == mhIn &&
+                        temporalState.lowResMask.size == mwIn * mhIn
+                    ) {
+                        temporalState.lowResMask
+                    } else {
+                        resizeMaskFn(
+                            temporalState.lowResMask,
+                            temporalState.lowResW,
+                            temporalState.lowResH,
+                            mwIn,
+                            mhIn
+                        )
+                    }
+                } else {
+                    FloatArray(mwIn * mhIn)
+                }
+
+                val mTensor = createFloatLikeTensor(env, maskArr, longArrayOf(1, 1, mhIn.toLong(), mwIn.toLong()), decSpec.maskInputType)
+                decInputs[decSpec.maskInputName] = mTensor
+                createdTensors.add(mTensor)
+
+                if (decSpec.hasMaskInputName != null && decSpec.hasMaskInputType != null) {
+                    val flagVal = if (canReusePrevVideoMask) 1f else 0f
+                    val flagShape = if (decSpec.hasMaskInputRank == 0) longArrayOf() else longArrayOf(1)
+                    val hTensor = createNumericTensor(env, floatArrayOf(flagVal), flagShape, decSpec.hasMaskInputType)
+                    decInputs[decSpec.hasMaskInputName] = hTensor
+                    createdTensors.add(hTensor)
+                }
+            } else if (decSpec.hasMaskInputName != null && decSpec.hasMaskInputType != null) {
+                val flagShape = if (decSpec.hasMaskInputRank == 0) longArrayOf() else longArrayOf(1)
+                val hTensor = createNumericTensor(env, floatArrayOf(0f), flagShape, decSpec.hasMaskInputType)
+                decInputs[decSpec.hasMaskInputName] = hTensor
+                createdTensors.add(hTensor)
+            }
+
+            if (decSpec.origSizeInputName != null && decSpec.origSizeInputType != null) {
+                val sizeShape = if (decSpec.origSizeRank == 2) longArrayOf(1, 2) else longArrayOf(2)
+                val origH = if (isPreprocess && !isRank3Preprocess) inH.toFloat() else outH.toFloat()
+                val origW = if (isPreprocess && !isRank3Preprocess) inW.toFloat() else outW.toFloat()
+                val sTensor = createNumericTensor(env, floatArrayOf(origH, origW), sizeShape, decSpec.origSizeInputType)
+                decInputs[decSpec.origSizeInputName] = sTensor
+                createdTensors.add(sTensor)
+            }
 
             val refGridW = if (isRank3Preprocess) 1024 else inW
             val refGridH = if (isRank3Preprocess) 1024 else inH
@@ -1016,7 +1093,7 @@ class CustomOnnxModelAdapter {
                     inH = refGridH,
                     outW = outW,
                     outH = outH,
-                    useAspectPadding = true,
+                    useAspectPadding = !isPreprocess,
                     persistVideoMask = (!isImage && decSpec.maskInputName != null),
                     tSec = tSec,
                     activationMode = resolveEffectiveActivation(profile, bundle.defaultProfile.activationMode),
@@ -1124,6 +1201,8 @@ class CustomOnnxModelAdapter {
         }
 
         if (maskInputName != null && maskInputType != null) {
+            val mhIn = maskInputH
+            val mwIn = maskInputW
             val canReusePrevVideoMask = !isImage &&
                 trackedPins.isEmpty() &&
                 temporalState != null &&
@@ -1134,22 +1213,22 @@ class CustomOnnxModelAdapter {
                 (tSec - temporalState.frameTimeSec) <= 0.35f
 
             val maskArr = if (canReusePrevVideoMask && temporalState != null) {
-                if (temporalState.lowResW == maskInputW &&
-                    temporalState.lowResH == maskInputH &&
-                    temporalState.lowResMask.size == maskInputW * maskInputH
+                if (temporalState.lowResW == mwIn &&
+                    temporalState.lowResH == mhIn &&
+                    temporalState.lowResMask.size == mwIn * mhIn
                 ) {
                     temporalState.lowResMask
                 } else {
-                    resizeMaskFn(
+                    resizeMaskBilinear(
                         temporalState.lowResMask,
                         temporalState.lowResW,
                         temporalState.lowResH,
-                        maskInputW,
-                        maskInputH
+                        mwIn,
+                        mhIn
                     )
                 }
             } else {
-                FloatArray(maskInputW * maskInputH)
+                FloatArray(mwIn * mhIn)
             }
 
             val mTensor = createFloatLikeTensor(
@@ -1202,10 +1281,10 @@ class CustomOnnxModelAdapter {
         useAspectPadding: Boolean,
         persistVideoMask: Boolean,
         tSec: Float,
-        activationMode: CustomActivationMode,
-        invertMask: Boolean,
-        selectWholeObjectIdx: (FloatArray, Int, Int, Int, Int, Int, FloatArray?, List<List<Float>>) -> Int,
-        resizeMaskFn: (FloatArray, Int, Int, Int, Int) -> FloatArray
+        activationMode: CustomActivationMode = CustomActivationMode.AUTO,
+        invertMask: Boolean = false,
+        selectWholeObjectIdx: (FloatArray, Int, Int, Int, Int, Int, FloatArray?, List<List<Float>>) -> Int = ::selectBestWholeObjectMaskIdx,
+        resizeMaskFn: (FloatArray, Int, Int, Int, Int) -> FloatArray = ::resizeMaskBilinear
     ): InferOutput? {
         val outRaw = results.get(maskOutputName).orElse(null) as? OnnxTensor
             ?: (results[0] as? OnnxTensor)
@@ -1267,7 +1346,7 @@ class CustomOnnxModelAdapter {
         val treatAsLogits = when (activationMode) {
             CustomActivationMode.FORCE_SIGMOID -> true
             CustomActivationMode.ALREADY_PROBABILITY -> false
-            CustomActivationMode.AUTO -> shouldTreatAsLogits(rawFloats, planeSize)
+            CustomActivationMode.AUTO -> CustomOnnxModelAdapter.shouldTreatAsLogits(rawFloats, planeSize)
         }
 
         val pickedIdx = if (numMasks > 1) {
@@ -1337,9 +1416,9 @@ class CustomOnnxModelAdapter {
         validH: Int,
         isNchw: Boolean,
         type: OnnxJavaType,
-        rank: Int,
-        normPreset: CustomNormPreset,
-        raw255Float: Boolean
+        rank: Int = 4,
+        normPreset: CustomNormPreset = CustomNormPreset.IMAGENET,
+        raw255Float: Boolean = false
     ): OnnxTensor {
         val plane = inW * inH
         val shape = if (rank == 3) {
@@ -1387,7 +1466,7 @@ class CustomOnnxModelAdapter {
         }
 
         val floatData = FloatArray(3 * plane)
-        val params = normConstants(if (raw255Float) CustomNormPreset.SAM_RAW_255 else normPreset, raw255Float)
+        val params = CustomOnnxModelAdapter.normConstants(if (raw255Float) CustomNormPreset.SAM_RAW_255 else normPreset, raw255Float)
         val meanR = params[0]
         val meanG = params[1]
         val meanB = params[2]
@@ -1513,7 +1592,7 @@ class CustomOnnxModelAdapter {
                 val out = FloatArray(sb.remaining())
                 var idx = 0
                 while (sb.hasRemaining()) {
-                    out[idx++] = float16ToFloat(sb.get())
+                    out[idx++] = CustomOnnxModelAdapter.float16ToFloat(sb.get())
                 }
                 out
             }
@@ -1526,273 +1605,448 @@ class CustomOnnxModelAdapter {
         }
     }
 
-    companion object {
+    private fun floatToFloat16(value: Float): Short = CustomOnnxModelAdapter.floatToFloat16(value)
 
-        fun detectDefaultSingleProfile(
-            fileNameHint: String,
-            hasPromptInputs: Boolean,
-            isNchw: Boolean,
-            isDynamicSpatial: Boolean,
-            inputW: Int,
-            inputH: Int,
-            imageInputType: OnnxJavaType,
-            outputCount: Int
-        ): CustomVisionSlotProfile {
-            val lower = fileNameHint.lowercase(Locale.US)
-            if (hasPromptInputs) {
-                val summary = "Promptable SAM (${if (isNchw) "NCHW" else "NHWC"} ${inputW}x${inputH}, $imageInputType)"
-                return CustomVisionSlotProfile(
-                    family = CustomModelFamily.SAM_1EMBED,
-                    normPreset = CustomNormPreset.IMAGENET,
-                    outputHeadMode = CustomOutputHeadMode.FIRST_HEAD,
-                    activationMode = CustomActivationMode.FORCE_SIGMOID,
-                    inputSizeCap = CustomInputSizeCap.AUTO,
-                    detectedFamilyLabel = "Promptable SAM",
-                    detectedSummary = summary
-                )
-            }
-
-            val norm: CustomNormPreset
-            val head: CustomOutputHeadMode
-            val act: CustomActivationMode
-            val modelLabel: String
-
-            when {
-                lower.contains("rmbg-1.4") || lower.contains("rmbg_1.4") || lower.contains("rmbg14") -> {
-                    norm = CustomNormPreset.CENTERED_HALF
-                    head = CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "RMBG-1.4"
-                }
-                lower.contains("isnet") || lower.contains("is-net") -> {
-                    norm = CustomNormPreset.CENTERED_HALF
-                    head = CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "IS-Net"
-                }
-                lower.contains("modnet") -> {
-                    norm = CustomNormPreset.CENTERED_ONE
-                    head = CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.ALREADY_PROBABILITY
-                    modelLabel = "MODNet"
-                }
-                lower.contains("birefnet") -> {
-                    norm = CustomNormPreset.IMAGENET
-                    head = if (outputCount > 1) CustomOutputHeadMode.LAST_HEAD else CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "BiRefNet"
-                }
-                lower.contains("rmbg-2") || lower.contains("rmbg_2") || lower.contains("rmbg2") -> {
-                    norm = CustomNormPreset.IMAGENET
-                    head = if (outputCount > 1) CustomOutputHeadMode.LAST_HEAD else CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "RMBG-2.0"
-                }
-                lower.contains("u2net") || lower.contains("silueta") -> {
-                    norm = CustomNormPreset.IMAGENET
-                    head = CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "U2-Net"
-                }
-                lower.contains("inspyrenet") -> {
-                    norm = CustomNormPreset.IMAGENET
-                    head = CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "InSPyReNet"
-                }
-                else -> {
-                    norm = if (imageInputType == OnnxJavaType.UINT8) CustomNormPreset.ZERO_TO_ONE else CustomNormPreset.IMAGENET
-                    head = if (outputCount > 1) CustomOutputHeadMode.LAST_HEAD else CustomOutputHeadMode.FIRST_HEAD
-                    act = CustomActivationMode.AUTO
-                    modelLabel = "1-Stage Matte"
-                }
-            }
-
-            val sizeCap = if (isDynamicSpatial) CustomInputSizeCap.RES_512 else CustomInputSizeCap.AUTO
-            val dynTag = if (isDynamicSpatial) " (dyn→512)" else ""
-            val summary = "$modelLabel • ${if (isNchw) "NCHW" else "NHWC"} ${inputW}x${inputH}$dynTag • ${norm.label}"
-            return CustomVisionSlotProfile(
-                family = CustomModelFamily.DIRECT_MATTE_1STAGE,
-                normPreset = norm,
-                outputHeadMode = head,
-                activationMode = act,
-                inputSizeCap = sizeCap,
-                detectedFamilyLabel = modelLabel,
-                detectedSummary = summary
-            )
+    private fun computeCustomModelSignature(path: String?, decoderPath: String?, isImage: Boolean): Int {
+        if (path.isNullOrBlank()) return 0
+        val file = File(path)
+        if (!file.exists()) return 0
+        var h = if (isImage) 101 else 203
+        h = h * 31 + path.hashCode()
+        h = h * 31 + file.length().hashCode()
+        h = h * 31 + file.lastModified().hashCode()
+        if (!decoderPath.isNullOrBlank()) {
+            val decFile = File(decoderPath)
+            if (!decFile.exists()) return 0
+            h = h * 31 + decoderPath.hashCode()
+            h = h * 31 + decFile.length().hashCode()
+            h = h * 31 + decFile.lastModified().hashCode()
         }
+        return if (h == 0) 1 else h
+    }
 
-        fun detectDefaultPairProfile(
-            encSpec: EncoderSpec,
-            decSpec: DecoderSpec,
-            fileNameHint: String
-        ): CustomVisionSlotProfile {
-            val lower = fileNameHint.lowercase(Locale.US)
-            val embCount = decSpec.embeddingInputs.size
-            val hasHighRes = decSpec.embeddingInputs.keys.any { it.lowercase(Locale.US).contains("high_res") }
-            val hasInterm = decSpec.embeddingInputs.keys.any {
-                val l = it.lowercase(Locale.US)
-                l.contains("interm") || l.contains("hq") || l.contains("early")
-            }
+    private fun selectBestWholeObjectMaskIdx(
+        allLogits: FloatArray,
+        numMasks: Int,
+        mw: Int,
+        mh: Int,
+        mwValid: Int,
+        mhValid: Int,
+        scores: FloatArray?,
+        boxes: List<List<Float>>
+    ): Int {
+        if (numMasks <= 1) return 0
+        val defaultIdx = scores?.indices?.maxByOrNull { scores[it] }?.coerceIn(0, numMasks - 1) ?: 0
+        if (boxes.isEmpty() || boxes[0].size < 4) return defaultIdx
 
-            val family = when {
-                hasHighRes || embCount >= 3 || lower.contains("sam2") || lower.contains("sam_2") -> CustomModelFamily.SAM_2_1_3EMBED
-                hasInterm || embCount == 2 || lower.contains("hq") -> CustomModelFamily.SAM_HQ_2EMBED
-                else -> CustomModelFamily.SAM_1EMBED
-            }
-            val layout = if (encSpec.isNchw) "NCHW" else "NHWC"
-            val summary = "${family.label} • $layout ${encSpec.inputW}x${encSpec.inputH} • $embCount embed(s)"
-            return CustomVisionSlotProfile(
-                family = family,
-                normPreset = CustomNormPreset.IMAGENET,
-                outputHeadMode = CustomOutputHeadMode.FIRST_HEAD,
-                activationMode = CustomActivationMode.FORCE_SIGMOID,
-                inputSizeCap = CustomInputSizeCap.AUTO,
-                detectedFamilyLabel = family.label,
-                detectedSummary = summary
-            )
-        }
+        val box = boxes[0]
+        val bx0 = (box[0].coerceIn(0f, 1f) * mwValid).roundToInt().coerceIn(0, mwValid - 1)
+        val by0 = (box[1].coerceIn(0f, 1f) * mhValid).roundToInt().coerceIn(0, mhValid - 1)
+        val bx1 = ((box[0] + box[2]).coerceIn(0f, 1f) * mwValid).roundToInt().coerceIn(bx0 + 1, mwValid)
+        val by1 = ((box[1] + box[3]).coerceIn(0f, 1f) * mhValid).roundToInt().coerceIn(by0 + 1, mhValid)
+        val boxArea = ((bx1 - bx0) * (by1 - by0)).coerceAtLeast(1)
 
-        fun resolveEffectiveNorm(
-            profile: CustomVisionSlotProfile,
-            defaultNorm: CustomNormPreset,
-            raw255Default: Boolean
-        ): CustomNormPreset {
-            if (profile.normPreset != CustomNormPreset.AUTO) return profile.normPreset
-            return if (raw255Default) CustomNormPreset.SAM_RAW_255 else defaultNorm
-        }
+        val padX = ((bx1 - bx0) * 0.10f).roundToInt().coerceAtLeast(1)
+        val padY = ((by1 - by0) * 0.10f).roundToInt().coerceAtLeast(1)
+        val ex0 = (bx0 - padX).coerceAtLeast(0)
+        val ey0 = (by0 - padY).coerceAtLeast(0)
+        val ex1 = (bx1 + padX).coerceAtMost(mwValid)
+        val ey1 = (by1 + padY).coerceAtMost(mhValid)
 
-        fun resolveEffectiveActivation(
-            profile: CustomVisionSlotProfile,
-            defaultActivation: CustomActivationMode
-        ): CustomActivationMode {
-            return if (profile.activationMode != CustomActivationMode.AUTO) {
-                profile.activationMode
-            } else {
-                defaultActivation
-            }
-        }
+        val maxScore = scores?.maxOrNull() ?: 1.0f
+        var bestIdx = defaultIdx
+        var bestRank = -1e9f
+        val planeSize = mw * mh
 
-        fun pickOutputHeadName(
-            candidates: List<String>,
-            profile: CustomVisionSlotProfile,
-            defaultHeadMode: CustomOutputHeadMode
-        ): String {
-            if (candidates.isEmpty()) return "output"
-            if (candidates.size == 1) return candidates[0]
-            val mode = if (profile.outputHeadMode != CustomOutputHeadMode.AUTO) {
-                profile.outputHeadMode
-            } else {
-                defaultHeadMode
-            }
-            return when (mode) {
-                CustomOutputHeadMode.LAST_HEAD -> candidates.last()
-                else -> candidates.first()
-            }
-        }
+        for (k in 0 until numMasks) {
+            val baseScore = scores?.getOrNull(k) ?: 0.5f
+            val offset = k * planeSize
+            var inBoxFg = 0
+            var totalFg = 0
+            var outBoxFg = 0
 
-        /**
-         * Returns [meanR, meanG, meanB, invStdR, invStdG, invStdB] for channel byte values in 0..255.
-         */
-        fun normConstants(preset: CustomNormPreset, raw255: Boolean = false): FloatArray {
-            if (raw255 && preset == CustomNormPreset.SAM_RAW_255) {
-                return floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f)
-            }
-            return when (preset) {
-                CustomNormPreset.IMAGENET, CustomNormPreset.AUTO, CustomNormPreset.SAM_RAW_255 ->
-                    floatArrayOf(123.675f, 116.28f, 103.53f, 1f / 58.395f, 1f / 57.12f, 1f / 57.375f)
-                CustomNormPreset.CENTERED_HALF ->
-                    floatArrayOf(127.5f, 127.5f, 127.5f, 1f / 255f, 1f / 255f, 1f / 255f)
-                CustomNormPreset.CENTERED_ONE ->
-                    floatArrayOf(127.5f, 127.5f, 127.5f, 1f / 127.5f, 1f / 127.5f, 1f / 127.5f)
-                CustomNormPreset.ZERO_TO_ONE ->
-                    floatArrayOf(0f, 0f, 0f, 1f / 255f, 1f / 255f, 1f / 255f)
-            }
-        }
-
-        fun resolveTargetInputDims(
-            baseW: Int,
-            baseH: Int,
-            isDynamicSpatial: Boolean,
-            cap: CustomInputSizeCap
-        ): Pair<Int, Int> {
-            if (!isDynamicSpatial) return baseW to baseH
-            val targetPx = if (cap != CustomInputSizeCap.AUTO && cap.maxPx > 0) cap.maxPx else 512
-            val snapped = ((targetPx + 15) / 32) * 32
-            return snapped.coerceIn(256, 1024) to snapped.coerceIn(256, 1024)
-        }
-
-        fun computeLetterboxSize(srcW: Int, srcH: Int, dstW: Int, dstH: Int): Pair<Int, Int> {
-            val sw = srcW.coerceAtLeast(1).toFloat()
-            val sh = srcH.coerceAtLeast(1).toFloat()
-            val scale = min(dstW.toFloat() / sw, dstH.toFloat() / sh)
-            val validW = (sw * scale).roundToInt().coerceIn(1, dstW)
-            val validH = (sh * scale).roundToInt().coerceIn(1, dstH)
-            return validW to validH
-        }
-
-        fun shouldTreatAsLogits(rawFloats: FloatArray, planeSize: Int): Boolean {
-            val count = min(rawFloats.size, planeSize)
-            if (count <= 0) return false
-            var minVal = Float.MAX_VALUE
-            var maxVal = -Float.MAX_VALUE
-            for (i in 0 until count) {
-                val v = rawFloats[i]
-                if (v < minVal) minVal = v
-                if (v > maxVal) maxVal = v
-            }
-            return (minVal < -0.05f || maxVal > 1.05f)
-        }
-
-        fun floatToFloat16(value: Float): Short {
-            val bits = java.lang.Float.floatToRawIntBits(value)
-            val sign = (bits ushr 16) and 0x8000
-            val exp = ((bits ushr 23) and 0xFF) - 127 + 15
-            var mant = bits and 0x7FFFFF
-            return when {
-                exp <= 0 -> {
-                    if (exp < -10) sign.toShort()
-                    else {
-                        mant = mant or 0x800000
-                        val shift = 14 - exp
-                        val halfMant = mant ushr shift
-                        (sign or halfMant).toShort()
-                    }
-                }
-                exp >= 31 -> (sign or 0x7C00).toShort()
-                else -> (sign or (exp shl 10) or (mant ushr 13)).toShort()
-            }
-        }
-
-        fun float16ToFloat(half: Short): Float {
-            val h = half.toInt() and 0xFFFF
-            val sign = (h and 0x8000) shl 16
-            var exp = (h ushr 10) and 0x1F
-            var mant = h and 0x03FF
-            return when (exp) {
-                0 -> {
-                    if (mant == 0) {
-                        java.lang.Float.intBitsToFloat(sign)
-                    } else {
-                        var shift = 0
-                        while ((mant and 0x0400) == 0) {
-                            mant = mant shl 1
-                            shift++
+            for (cy in 0 until mhValid) {
+                val rowOff = offset + cy * mw
+                val inY = cy in by0 until by1
+                val inExY = cy in ey0 until ey1
+                for (cx in 0 until mwValid) {
+                    if (allLogits.getOrElse(rowOff + cx) { -10f } > 0f) {
+                        totalFg++
+                        if (inY && cx in bx0 until bx1) {
+                            inBoxFg++
+                        } else if (!(inExY && cx in ex0 until ex1)) {
+                            outBoxFg++
                         }
-                        mant = mant and 0x03FF
-                        val newExp = (127 - 15 - shift + 1) shl 23
-                        java.lang.Float.intBitsToFloat(sign or newExp or (mant shl 13))
                     }
                 }
-                31 -> {
-                    val infOrNan = (0xFF shl 23) or (mant shl 13)
-                    java.lang.Float.intBitsToFloat(sign or infOrNan)
+            }
+
+            val boxFill = inBoxFg.toFloat() / boxArea.toFloat()
+            val outSpill = if (totalFg > 0) outBoxFg.toFloat() / totalFg.toFloat() else 0f
+            var rank = baseScore
+            if (boxFill < 0.22f && baseScore >= maxScore - 0.18f) {
+                rank -= 0.35f
+            } else if (baseScore >= maxScore - 0.15f) {
+                rank += 0.15f * boxFill.coerceAtMost(0.85f)
+            }
+            if (boxFill > 0.90f) {
+                rank -= (boxFill - 0.90f) * 1.4f
+            }
+            if (outSpill > 0.45f) {
+                rank -= 0.25f
+            }
+            if (rank > bestRank) {
+                bestRank = rank
+                bestIdx = k
+            }
+        }
+        return bestIdx.coerceIn(0, numMasks - 1)
+    }
+
+    private suspend fun deriveMultiPointPersonPrompt(source: Bitmap, box: List<Float>): SamPromptOptions {
+        val probeW = 128
+        val probeH = 128
+        val probe = getMediaPipeMask(source, probeW, probeH)
+
+        val bx = box[0].coerceIn(0f, 1f)
+        val by = box[1].coerceIn(0f, 1f)
+        val bw = box[2].coerceIn(0.02f, 1f - bx)
+        val bh = box[3].coerceIn(0.02f, 1f - by)
+
+        val x0 = (bx * probeW).roundToInt().coerceIn(0, probeW - 1)
+        val y0 = (by * probeH).roundToInt().coerceIn(0, probeH - 1)
+        val x1 = ((bx + bw) * probeW).roundToInt().coerceIn(x0 + 1, probeW)
+        val y1 = ((by + bh) * probeH).roundToInt().coerceIn(y0 + 1, probeH)
+
+        val bandSpan = (y1 - y0).coerceAtLeast(3)
+        val yCut1 = y0 + (bandSpan * 0.33f).roundToInt()
+        val yCut2 = y0 + (bandSpan * 0.66f).roundToInt()
+        val midX = (x0 + x1) / 2
+
+        fun bandCentroid(rx0: Int, rx1: Int, ry0: Int, ry1: Int): SamPointPrompt? {
+            var sx = 0f
+            var sy = 0f
+            var cnt = 0
+            for (y in ry0 until ry1) {
+                val row = y * probeW
+                for (x in rx0 until rx1) {
+                    if (probe.data[row + x] >= 0.65f) {
+                        sx += x
+                        sy += y
+                        cnt++
+                    }
                 }
-                else -> {
-                    val newExp = (exp + 127 - 15) shl 23
-                    java.lang.Float.intBitsToFloat(sign or newExp or (mant shl 13))
+            }
+            return if (cnt >= 6) {
+                SamPointPrompt(
+                    (sx / cnt / probeW).coerceIn(0f, 1f),
+                    (sy / cnt / probeH).coerceIn(0f, 1f),
+                    1
+                )
+            } else {
+                null
+            }
+        }
+
+        val pts = mutableListOf<SamPointPrompt>()
+        bandCentroid(x0, x1, y0, yCut1)?.let { pts.add(it) }
+        bandCentroid(x0, x1, yCut1, yCut2)?.let { pts.add(it) }
+        bandCentroid(x0, midX, yCut2, y1)?.let { pts.add(it) }
+        bandCentroid(midX, x1, yCut2, y1)?.let { pts.add(it) }
+
+        if (pts.isEmpty()) {
+            val cx = (bx + bw * 0.5f).coerceIn(0f, 1f)
+            pts.add(SamPointPrompt(cx, (by + bh * 0.25f).coerceIn(0f, 1f), 1))
+            pts.add(SamPointPrompt(cx, (by + bh * 0.50f).coerceIn(0f, 1f), 1))
+            pts.add(SamPointPrompt(cx, (by + bh * 0.72f).coerceIn(0f, 1f), 1))
+        }
+
+        val negLeftX = ((bx - 0.06f).coerceIn(0.02f, 0.98f))
+        val negRightX = ((bx + bw + 0.06f).coerceIn(0.02f, 0.98f))
+        val negY = (by + bh * 0.15f).coerceIn(0.04f, 0.45f)
+        val nyIdx = (negY * probeH).roundToInt().coerceIn(0, probeH - 1) * probeW
+        if (bx > 0.08f && probe.data[nyIdx + (negLeftX * probeW).roundToInt().coerceIn(0, probeW - 1)] < 0.15f) {
+            pts.add(SamPointPrompt(negLeftX, negY, 0))
+        }
+        if (bx + bw < 0.92f && probe.data[nyIdx + (negRightX * probeW).roundToInt().coerceIn(0, probeW - 1)] < 0.15f) {
+            pts.add(SamPointPrompt(negRightX, negY, 0))
+        }
+
+        return SamPromptOptions(boxes = listOf(listOf(bx, by, bw, bh)), points = pts)
+    }
+
+    private suspend fun deriveAutoPromptFromMask(source: Bitmap): SamPromptOptions {
+        val probeW = 128
+        val probeH = 128
+        val probe = getMediaPipeMask(source, probeW, probeH)
+        var minX = probeW
+        var minY = probeH
+        var maxX = -1
+        var maxY = -1
+        var sumX = 0f
+        var sumY = 0f
+        var count = 0
+
+        for (y in 0 until probeH) {
+            val row = y * probeW
+            for (x in 0 until probeW) {
+                if (probe.data[row + x] >= 0.45f) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    sumX += x
+                    sumY += y
+                    count++
                 }
             }
         }
+
+        return if (count >= 16 && maxX > minX && maxY > minY) {
+            val bx = (minX.toFloat() / probeW).coerceIn(0f, 1f)
+            val by = (minY.toFloat() / probeH).coerceIn(0f, 1f)
+            val bw = ((maxX - minX + 1).toFloat() / probeW).coerceIn(0.02f, 1f - bx)
+            val bh = ((maxY - minY + 1).toFloat() / probeH).coerceIn(0.02f, 1f - by)
+            val cx = (sumX / count / probeW).coerceIn(0f, 1f)
+            val cy = (sumY / count / probeH).coerceIn(0f, 1f)
+            val pts = mutableListOf(SamPointPrompt(cx, cy, 1))
+            if (bh >= 0.30f) {
+                pts.add(SamPointPrompt(cx, (by + bh * 0.25f).coerceIn(0f, 1f), 1))
+                pts.add(SamPointPrompt(cx, (by + bh * 0.72f).coerceIn(0f, 1f), 1))
+            }
+            SamPromptOptions(
+                boxes = listOf(listOf(bx, by, bw, bh)),
+                points = pts
+            )
+        } else {
+            SamPromptOptions(points = listOf(SamPointPrompt(0.5f, 0.5f, 1)))
+        }
+    }
+
+    fun applyMaskToCutout(
+        source: Bitmap,
+        mask: MaskResult,
+        feather: Float = 0.45f,
+        hardEdge: Boolean = false,
+        threshold: Float = 0.5f,
+        preserveSoftAlpha: Boolean = false
+    ): Bitmap {
+        val w = mask.width
+        val h = mask.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        drawCover(canvas, source, 0f, 0f, w.toFloat(), h.toFloat(), 1f)
+
+        val pixels = IntArray(w * h)
+        out.getPixels(pixels, 0, w, 0, 0, w, h)
+        val data = mask.data
+        val denom = max(0.05f, 1f - feather)
+
+        for (i in pixels.indices) {
+            val conf = data.getOrElse(i) { 0f }
+            val alpha = when {
+                hardEdge || feather <= 0f -> if (conf >= threshold) 1f else 0f
+                preserveSoftAlpha -> if (conf <= 0.015f) 0f else conf.coerceIn(0f, 1f)
+                else -> if (conf > feather) min(1f, (conf - feather) / denom) else 0f
+            }
+            val a = (255f * alpha).roundToInt().coerceIn(0, 255)
+            pixels[i] = (pixels[i] and 0x00FFFFFF) or (a shl 24)
+        }
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    fun drawCover(
+        canvas: Canvas,
+        media: Bitmap,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        zoom: Float = 1f
+    ) {
+        if (media.isRecycled || media.width <= 0 || media.height <= 0 || w <= 0f || h <= 0f) return
+        val mw = media.width.coerceAtLeast(1).toFloat()
+        val mh = media.height.coerceAtLeast(1).toFloat()
+        val scale = max(w / mw, h / mh) * zoom
+        val dw = mw * scale
+        val dh = mh * scale
+        val left = x + (w - dw) / 2f
+        val top = y + (h - dh) / 2f
+        canvas.save()
+        canvas.clipRect(x, y, x + w, y + h)
+        canvas.drawBitmap(
+            media,
+            null,
+            android.graphics.RectF(left, top, left + dw, top + dh),
+            Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        )
+        canvas.restore()
+    }
+
+    fun chromaKey(
+        source: Bitmap,
+        outW: Int,
+        outH: Int,
+        targetR: Int = 0,
+        targetG: Int = 200,
+        targetB: Int = 0,
+        tolerance: Float = 90f,
+        feather: Float = 35f
+    ): Bitmap {
+        val w = outW.coerceAtLeast(2)
+        val h = outH.coerceAtLeast(2)
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        drawCover(Canvas(out), source, 0f, 0f, w.toFloat(), h.toFloat(), 1f)
+
+        val pixels = IntArray(w * h)
+        out.getPixels(pixels, 0, w, 0, 0, w, h)
+        val safeFeather = max(1f, feather)
+
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val a = (px ushr 24) and 0xFF
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
+            val dr = (r - targetR).toFloat()
+            val dg = (g - targetG).toFloat()
+            val db = (b - targetB).toFloat()
+            val dist = sqrt(dr * dr + dg * dg + db * db)
+            val newA = when {
+                dist < tolerance -> 0
+                dist < tolerance + safeFeather -> (a * ((dist - tolerance) / safeFeather)).roundToInt().coerceIn(0, 255)
+                else -> a
+            }
+            pixels[i] = (px and 0x00FFFFFF) or (newA shl 24)
+        }
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    private fun resizeMaskBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
+        if (sw == dw && sh == dh && src.size >= sw * sh) return src
+        if (sw <= 0 || sh <= 0 || src.isEmpty()) return FloatArray(dw * dh)
+        val out = FloatArray(dw * dh)
+        val xRatio = if (dw > 1) (sw - 1).toFloat() / (dw - 1) else 0f
+        val yRatio = if (dh > 1) (sh - 1).toFloat() / (dh - 1) else 0f
+
+        for (y in 0 until dh) {
+            val gy = y * yRatio
+            val y0 = gy.toInt().coerceIn(0, sh - 1)
+            val y1 = min(y0 + 1, sh - 1)
+            val dy = gy - y0
+            val row0 = y0 * sw
+            val row1 = y1 * sw
+            val outRow = y * dw
+
+            for (x in 0 until dw) {
+                val gx = x * xRatio
+                val x0 = gx.toInt().coerceIn(0, sw - 1)
+                val x1 = min(x0 + 1, sw - 1)
+                val dx = gx - x0
+
+                val v00 = src.getOrElse(row0 + x0) { 0f }
+                val v10 = src.getOrElse(row0 + x1) { 0f }
+                val v01 = src.getOrElse(row1 + x0) { 0f }
+                val v11 = src.getOrElse(row1 + x1) { 0f }
+                val top = v00 + (v10 - v00) * dx
+                val bot = v01 + (v11 - v01) * dx
+                out[outRow + x] = (top + (bot - top) * dy).coerceIn(0f, 1f)
+            }
+        }
+        return out
+    }
+
+    private fun computePinsSignature(trackedPins: List<TrackedPinState>): Int {
+        if (trackedPins.isEmpty()) return 0
+        var h = 19
+        for (p in trackedPins) {
+            h = h * 31 + p.pinId.hashCode()
+            h = h * 31 + (p.normX * 1000f).roundToInt()
+            h = h * 31 + (p.normY * 1000f).roundToInt()
+            h = h * 31 + (p.radiusNorm * 1000f).roundToInt()
+            h = h * 31 + if (p.isInclude) 1 else 0
+        }
+        return h
+    }
+
+    private fun buildPromptSignature(opts: SamPromptOptions): Int {
+        var h = 17
+        for (box in opts.boxes) {
+            for (v in box) {
+                h = h * 31 + (v * 1000f).roundToInt()
+            }
+        }
+        for (pt in opts.points) {
+            h = h * 31 + (pt.x * 1000f).roundToInt()
+            h = h * 31 + (pt.y * 1000f).roundToInt()
+            h = h * 31 + pt.label
+        }
+        return h
+    }
+
+    private fun computeBitmapHash(bmp: Bitmap): Int {
+        val sample = Bitmap.createScaledBitmap(bmp, 32, 32, false)
+        val px = IntArray(1024)
+        sample.getPixels(px, 0, 32, 0, 0, 32, 32)
+        if (sample !== bmp) sample.recycle()
+        var h = bmp.width * 31 + bmp.height
+        for (p in px) h = h * 31 + p
+        return h
+    }
+
+    fun clearMasksOnly() {
+        maskCache.clearMasksOnly()
+    }
+
+    fun clearCaches() {
+        lastCustomPairEmbedding = null
+        resetTemporalVideoStateLocked()
+        maskCache.clear()
+    }
+
+    fun release() {
+        runCatching { deepLabSegmenter?.close() }
+        runCatching { multiclassSegmenter?.close() }
+        runCatching { objectDetector?.close() }
+        runCatching { samEncoderSession?.close() }
+        runCatching { samDecoderSession?.close() }
+        runCatching { customPhotoSession?.close() }
+        runCatching { customPhotoPairBundle?.encoderSession?.close() }
+        runCatching { customPhotoPairBundle?.decoderSession?.close() }
+        runCatching { customVideoSession?.close() }
+        runCatching { customVideoPairBundle?.encoderSession?.close() }
+        runCatching { customVideoPairBundle?.decoderSession?.close() }
+        runCatching {
+            if (samScaled1024Bmp?.isRecycled == false) samScaled1024Bmp?.recycle()
+        }
+        deepLabSegmenter = null
+        multiclassSegmenter = null
+        objectDetector = null
+        samEncoderSession = null
+        samDecoderSession = null
+        customPhotoSession = null
+        customPhotoSpec = null
+        customPhotoPairBundle = null
+        customVideoSession = null
+        customVideoSpec = null
+        customVideoPairBundle = null
+        lastCustomPairEmbedding = null
+        resetTemporalVideoStateLocked()
+        samScaled1024Bmp = null
+        samScaled1024Canvas = null
+        samPixels1024 = null
+        samTensorData1024 = null
+        samEmptyMaskInput = null
+        maskCache.clear()
+    }
+
+    companion object {
+        const val MODEL_DEEPLAB = "deeplab_v3.tflite"
+        const val MODEL_SELFIE_MULTICLASS = "selfie_multiclass_256x256.tflite"
+        const val MODEL_EFFICIENTDET = "efficientdet_lite0.tflite"
+        const val MODEL_EDGE_SAM_ENCODER = "edge_sam_3x_encoder.onnx"
+        const val MODEL_EDGE_SAM_DECODER = "edge_sam_3x_decoder.onnx"
     }
 }
