@@ -1027,7 +1027,7 @@ private fun CustomModelSlotCard(
                                     modifier = Modifier
                                         .size(68.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.rgb(18, 2, 6))
+                                        .background(Color(0xFF120206))
                                 )
                                 Column(
                                     modifier = Modifier.weight(1f),
