@@ -1735,9 +1735,9 @@ class CustomOnnxModelAdapter {
                 val family = CustomModelFamily.DIRECT_MATTE_1STAGE
                 val norm = when {
                     lower.contains("rmbg-1") || lower.contains("rmbg_1") || lower.contains("rmbg1") ->
-                        CustomNormPreset.CENTERED_ONE
-                    lower.contains("modnet") || lower.contains("u2net") || lower.contains("u2-net") ->
                         CustomNormPreset.CENTERED_HALF
+                    lower.contains("modnet") || lower.contains("u2net") || lower.contains("u2-net") ->
+                        CustomNormPreset.CENTERED_ONE
                     else -> CustomNormPreset.IMAGENET
                 }
                 val headMode = if (
@@ -1818,18 +1818,18 @@ class CustomOnnxModelAdapter {
             cap: CustomInputSizeCap
         ): Pair<Int, Int> {
             if (!isDynamicSpatial) return baseW to baseH
-            return if (cap.maxDim > 0) {
-                cap.maxDim to cap.maxDim
+            return if (cap.maxPx > 0) {
+                cap.maxPx to cap.maxPx
             } else {
                 baseW to baseH
             }
         }
 
-        fun computeLetterboxSize(srcW: Int, srcH: Int, targetW: Int, targetH: Int): Pair<Int, Int> {
+        fun computeLetterboxSize(srcW: Int, srcH: Int, dstW: Int, dstH: Int): Pair<Int, Int> {
             val sw = srcW.coerceAtLeast(1).toFloat()
             val sh = srcH.coerceAtLeast(1).toFloat()
-            val dw = targetW.coerceAtLeast(1)
-            val dh = targetH.coerceAtLeast(1)
+            val dw = dstW.coerceAtLeast(1)
+            val dh = dstH.coerceAtLeast(1)
             val scale = min(dw.toFloat() / sw, dh.toFloat() / sh)
             val validW = (sw * scale).roundToInt().coerceIn(1, dw)
             val validH = (sh * scale).roundToInt().coerceIn(1, dh)
@@ -1893,11 +1893,11 @@ class CustomOnnxModelAdapter {
             }
             return when (preset) {
                 CustomNormPreset.CENTERED_HALF -> {
-                    val inv = 1f / 127.5f
+                    val inv = 1f / 255f
                     floatArrayOf(127.5f, 127.5f, 127.5f, inv, inv, inv)
                 }
                 CustomNormPreset.CENTERED_ONE -> {
-                    val inv = 1f / 255f
+                    val inv = 1f / 127.5f
                     floatArrayOf(127.5f, 127.5f, 127.5f, inv, inv, inv)
                 }
                 CustomNormPreset.ZERO_TO_ONE -> {
