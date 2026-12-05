@@ -704,7 +704,7 @@ class SmartSegmenter(
                     encPath = path,
                     decPath = decPath,
                     label = "Slot 1 Custom Photo",
-                    nameHint = customPhotoDisplayName ?: customPhotoProfile.detectedFamilyLabel.takeIf { it.isNotBlank() }
+                    nameHint = customPhotoDisplayName ?: customPhotoProfile.detectedSummary.takeIf { it.isNotBlank() }
                 ) ?: return@withLock null
                 customPhotoPairBundle = bundle
                 return@withLock ActiveCustomSlot.Pair(bundle)
@@ -719,7 +719,7 @@ class SmartSegmenter(
                     onLog("Custom Photo model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
                     return@withLock null
                 }
-                val nameHint = customPhotoDisplayName ?: customPhotoProfile.detectedFamilyLabel.ifBlank { file.name }
+                val nameHint = customPhotoDisplayName ?: customPhotoProfile.detectedSummary.ifBlank { file.name }
                 val (spec, specErr) = inspectCustomGraph(session, nameHint)
                 if (spec == null) {
                     runCatching { session.close() }
@@ -753,7 +753,7 @@ class SmartSegmenter(
                     encPath = path,
                     decPath = decPath,
                     label = "Slot 2 Custom Video",
-                    nameHint = customVideoDisplayName ?: customVideoProfile.detectedFamilyLabel.takeIf { it.isNotBlank() }
+                    nameHint = customVideoDisplayName ?: customVideoProfile.detectedSummary.takeIf { it.isNotBlank() }
                 ) ?: return@withLock null
                 customVideoPairBundle = bundle
                 return@withLock ActiveCustomSlot.Pair(bundle)
@@ -768,7 +768,7 @@ class SmartSegmenter(
                     onLog("Custom Video model load failed (${err ?: "unknown"}); falling back to EdgeSAM.")
                     return@withLock null
                 }
-                val nameHint = customVideoDisplayName ?: customVideoProfile.detectedFamilyLabel.ifBlank { file.name }
+                val nameHint = customVideoDisplayName ?: customVideoProfile.detectedSummary.ifBlank { file.name }
                 val (spec, specErr) = inspectCustomGraph(session, nameHint)
                 if (spec == null) {
                     runCatching { session.close() }
@@ -3019,7 +3019,7 @@ class SmartSegmenter(
             FloatArray(3 * plane)
         }
 
-        val constants = CustomOnnxModelAdapter.normConstants(effectivePreset, raw255 = raw255Float)
+        val constants = CustomOnnxModelAdapter.normConstants(effectivePreset, raw255Float)
         val meanR = constants[0]
         val meanG = constants[1]
         val meanB = constants[2]
