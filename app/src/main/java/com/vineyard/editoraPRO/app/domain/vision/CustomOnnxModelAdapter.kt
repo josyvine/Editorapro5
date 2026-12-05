@@ -343,7 +343,7 @@ class CustomOnnxModelAdapter {
                 origSizeInputType = origSizeType,
                 origSizeRank = origSizeRank,
                 maskOutputCandidates = orderedNames,
-                scoreOutputName = scoreOutputName,
+                scoreOutputName = scoreOutName,
                 defaultProfile = defaultProfile
             )
         )
@@ -1219,7 +1219,7 @@ class CustomOnnxModelAdapter {
                 ) {
                     temporalState.lowResMask
                 } else {
-                    resizeMaskBilinear(
+                    resizeMaskFn(
                         temporalState.lowResMask,
                         temporalState.lowResW,
                         temporalState.lowResH,
@@ -1607,24 +1607,6 @@ class CustomOnnxModelAdapter {
 
     private fun floatToFloat16(value: Float): Short = CustomOnnxModelAdapter.floatToFloat16(value)
 
-    private fun computeCustomModelSignature(path: String?, decoderPath: String?, isImage: Boolean): Int {
-        if (path.isNullOrBlank()) return 0
-        val file = File(path)
-        if (!file.exists()) return 0
-        var h = if (isImage) 101 else 203
-        h = h * 31 + path.hashCode()
-        h = h * 31 + file.length().hashCode()
-        h = h * 31 + file.lastModified().hashCode()
-        if (!decoderPath.isNullOrBlank()) {
-            val decFile = File(decoderPath)
-            if (!decFile.exists()) return 0
-            h = h * 31 + decoderPath.hashCode()
-            h = h * 31 + decFile.length().hashCode()
-            h = h * 31 + decFile.lastModified().hashCode()
-        }
-        return if (h == 0) 1 else h
-    }
-
     private fun selectBestWholeObjectMaskIdx(
         allLogits: FloatArray,
         numMasks: Int,
@@ -1703,227 +1685,6 @@ class CustomOnnxModelAdapter {
         return bestIdx.coerceIn(0, numMasks - 1)
     }
 
-    private suspend fun deriveMultiPointPersonPrompt(source: Bitmap, box: List<Float>): SamPromptOptions {
-        val probeW = 128
-        val probeH = 128
-        val probe = getMediaPipeMask(source, probeW, probeH)
-
-        val bx = box[0].coerceIn(0f, 1f)
-        val by = box[1].coerceIn(0f, 1f)
-        val bw = box[2].coerceIn(0.02f, 1f - bx)
-        val bh = box[3].coerceIn(0.02f, 1f - by)
-
-        val x0 = (bx * probeW).roundToInt().coerceIn(0, probeW - 1)
-        val y0 = (by * probeH).roundToInt().coerceIn(0, probeH - 1)
-        val x1 = ((bx + bw) * probeW).roundToInt().coerceIn(x0 + 1, probeW)
-        val y1 = ((by + bh) * probeH).roundToInt().coerceIn(y0 + 1, probeH)
-
-        val bandSpan = (y1 - y0).coerceAtLeast(3)
-        val yCut1 = y0 + (bandSpan * 0.33f).roundToInt()
-        val yCut2 = y0 + (bandSpan * 0.66f).roundToInt()
-        val midX = (x0 + x1) / 2
-
-        fun bandCentroid(rx0: Int, rx1: Int, ry0: Int, ry1: Int): SamPointPrompt? {
-            var sx = 0f
-            var sy = 0f
-            var cnt = 0
-            for (y in ry0 until ry1) {
-                val row = y * probeW
-                for (x in rx0 until rx1) {
-                    if (probe.data[row + x] >= 0.65f) {
-                        sx += x
-                        sy += y
-                        cnt++
-                    }
-                }
-            }
-            return if (cnt >= 6) {
-                SamPointPrompt(
-                    (sx / cnt / probeW).coerceIn(0f, 1f),
-                    (sy / cnt / probeH).coerceIn(0f, 1f),
-                    1
-                )
-            } else {
-                null
-            }
-        }
-
-        val pts = mutableListOf<SamPointPrompt>()
-        bandCentroid(x0, x1, y0, yCut1)?.let { pts.add(it) }
-        bandCentroid(x0, x1, yCut1, yCut2)?.let { pts.add(it) }
-        bandCentroid(x0, midX, yCut2, y1)?.let { pts.add(it) }
-        bandCentroid(midX, x1, yCut2, y1)?.let { pts.add(it) }
-
-        if (pts.isEmpty()) {
-            val cx = (bx + bw * 0.5f).coerceIn(0f, 1f)
-            pts.add(SamPointPrompt(cx, (by + bh * 0.25f).coerceIn(0f, 1f), 1))
-            pts.add(SamPointPrompt(cx, (by + bh * 0.50f).coerceIn(0f, 1f), 1))
-            pts.add(SamPointPrompt(cx, (by + bh * 0.72f).coerceIn(0f, 1f), 1))
-        }
-
-        val negLeftX = ((bx - 0.06f).coerceIn(0.02f, 0.98f))
-        val negRightX = ((bx + bw + 0.06f).coerceIn(0.02f, 0.98f))
-        val negY = (by + bh * 0.15f).coerceIn(0.04f, 0.45f)
-        val nyIdx = (negY * probeH).roundToInt().coerceIn(0, probeH - 1) * probeW
-        if (bx > 0.08f && probe.data[nyIdx + (negLeftX * probeW).roundToInt().coerceIn(0, probeW - 1)] < 0.15f) {
-            pts.add(SamPointPrompt(negLeftX, negY, 0))
-        }
-        if (bx + bw < 0.92f && probe.data[nyIdx + (negRightX * probeW).roundToInt().coerceIn(0, probeW - 1)] < 0.15f) {
-            pts.add(SamPointPrompt(negRightX, negY, 0))
-        }
-
-        return SamPromptOptions(boxes = listOf(listOf(bx, by, bw, bh)), points = pts)
-    }
-
-    private suspend fun deriveAutoPromptFromMask(source: Bitmap): SamPromptOptions {
-        val probeW = 128
-        val probeH = 128
-        val probe = getMediaPipeMask(source, probeW, probeH)
-        var minX = probeW
-        var minY = probeH
-        var maxX = -1
-        var maxY = -1
-        var sumX = 0f
-        var sumY = 0f
-        var count = 0
-
-        for (y in 0 until probeH) {
-            val row = y * probeW
-            for (x in 0 until probeW) {
-                if (probe.data[row + x] >= 0.45f) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                    sumX += x
-                    sumY += y
-                    count++
-                }
-            }
-        }
-
-        return if (count >= 16 && maxX > minX && maxY > minY) {
-            val bx = (minX.toFloat() / probeW).coerceIn(0f, 1f)
-            val by = (minY.toFloat() / probeH).coerceIn(0f, 1f)
-            val bw = ((maxX - minX + 1).toFloat() / probeW).coerceIn(0.02f, 1f - bx)
-            val bh = ((maxY - minY + 1).toFloat() / probeH).coerceIn(0.02f, 1f - by)
-            val cx = (sumX / count / probeW).coerceIn(0f, 1f)
-            val cy = (sumY / count / probeH).coerceIn(0f, 1f)
-            val pts = mutableListOf(SamPointPrompt(cx, cy, 1))
-            if (bh >= 0.30f) {
-                pts.add(SamPointPrompt(cx, (by + bh * 0.25f).coerceIn(0f, 1f), 1))
-                pts.add(SamPointPrompt(cx, (by + bh * 0.72f).coerceIn(0f, 1f), 1))
-            }
-            SamPromptOptions(
-                boxes = listOf(listOf(bx, by, bw, bh)),
-                points = pts
-            )
-        } else {
-            SamPromptOptions(points = listOf(SamPointPrompt(0.5f, 0.5f, 1)))
-        }
-    }
-
-    fun applyMaskToCutout(
-        source: Bitmap,
-        mask: MaskResult,
-        feather: Float = 0.45f,
-        hardEdge: Boolean = false,
-        threshold: Float = 0.5f,
-        preserveSoftAlpha: Boolean = false
-    ): Bitmap {
-        val w = mask.width
-        val h = mask.height
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        drawCover(canvas, source, 0f, 0f, w.toFloat(), h.toFloat(), 1f)
-
-        val pixels = IntArray(w * h)
-        out.getPixels(pixels, 0, w, 0, 0, w, h)
-        val data = mask.data
-        val denom = max(0.05f, 1f - feather)
-
-        for (i in pixels.indices) {
-            val conf = data.getOrElse(i) { 0f }
-            val alpha = when {
-                hardEdge || feather <= 0f -> if (conf >= threshold) 1f else 0f
-                preserveSoftAlpha -> if (conf <= 0.015f) 0f else conf.coerceIn(0f, 1f)
-                else -> if (conf > feather) min(1f, (conf - feather) / denom) else 0f
-            }
-            val a = (255f * alpha).roundToInt().coerceIn(0, 255)
-            pixels[i] = (pixels[i] and 0x00FFFFFF) or (a shl 24)
-        }
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
-    }
-
-    fun drawCover(
-        canvas: Canvas,
-        media: Bitmap,
-        x: Float,
-        y: Float,
-        w: Float,
-        h: Float,
-        zoom: Float = 1f
-    ) {
-        if (media.isRecycled || media.width <= 0 || media.height <= 0 || w <= 0f || h <= 0f) return
-        val mw = media.width.coerceAtLeast(1).toFloat()
-        val mh = media.height.coerceAtLeast(1).toFloat()
-        val scale = max(w / mw, h / mh) * zoom
-        val dw = mw * scale
-        val dh = mh * scale
-        val left = x + (w - dw) / 2f
-        val top = y + (h - dh) / 2f
-        canvas.save()
-        canvas.clipRect(x, y, x + w, y + h)
-        canvas.drawBitmap(
-            media,
-            null,
-            android.graphics.RectF(left, top, left + dw, top + dh),
-            Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        )
-        canvas.restore()
-    }
-
-    fun chromaKey(
-        source: Bitmap,
-        outW: Int,
-        outH: Int,
-        targetR: Int = 0,
-        targetG: Int = 200,
-        targetB: Int = 0,
-        tolerance: Float = 90f,
-        feather: Float = 35f
-    ): Bitmap {
-        val w = outW.coerceAtLeast(2)
-        val h = outH.coerceAtLeast(2)
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        drawCover(Canvas(out), source, 0f, 0f, w.toFloat(), h.toFloat(), 1f)
-
-        val pixels = IntArray(w * h)
-        out.getPixels(pixels, 0, w, 0, 0, w, h)
-        val safeFeather = max(1f, feather)
-
-        for (i in pixels.indices) {
-            val px = pixels[i]
-            val a = (px ushr 24) and 0xFF
-            val r = (px shr 16) and 0xFF
-            val g = (px shr 8) and 0xFF
-            val b = px and 0xFF
-            val dr = (r - targetR).toFloat()
-            val dg = (g - targetG).toFloat()
-            val db = (b - targetB).toFloat()
-            val dist = sqrt(dr * dr + dg * dg + db * db)
-            val newA = when {
-                dist < tolerance -> 0
-                dist < tolerance + safeFeather -> (a * ((dist - tolerance) / safeFeather)).roundToInt().coerceIn(0, 255)
-                else -> a
-            }
-            pixels[i] = (px and 0x00FFFFFF) or (newA shl 24)
-        }
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
-    }
-
     private fun resizeMaskBilinear(src: FloatArray, sw: Int, sh: Int, dw: Int, dh: Int): FloatArray {
         if (sw == dw && sh == dh && src.size >= sw * sh) return src
         if (sw <= 0 || sh <= 0 || src.isEmpty()) return FloatArray(dw * dh)
@@ -1958,95 +1719,247 @@ class CustomOnnxModelAdapter {
         return out
     }
 
-    private fun computePinsSignature(trackedPins: List<TrackedPinState>): Int {
-        if (trackedPins.isEmpty()) return 0
-        var h = 19
-        for (p in trackedPins) {
-            h = h * 31 + p.pinId.hashCode()
-            h = h * 31 + (p.normX * 1000f).roundToInt()
-            h = h * 31 + (p.normY * 1000f).roundToInt()
-            h = h * 31 + (p.radiusNorm * 1000f).roundToInt()
-            h = h * 31 + if (p.isInclude) 1 else 0
-        }
-        return h
-    }
-
-    private fun buildPromptSignature(opts: SamPromptOptions): Int {
-        var h = 17
-        for (box in opts.boxes) {
-            for (v in box) {
-                h = h * 31 + (v * 1000f).roundToInt()
+    companion object {
+        fun detectDefaultSingleProfile(
+            fileNameHint: String,
+            hasPromptInputs: Boolean,
+            isNchw: Boolean,
+            isDynamicSpatial: Boolean,
+            inputW: Int,
+            inputH: Int,
+            imageInputType: OnnxJavaType,
+            outputCount: Int
+        ): CustomVisionSlotProfile {
+            val lower = fileNameHint.lowercase(Locale.US)
+            return if (!hasPromptInputs) {
+                val family = CustomModelFamily.DIRECT_MATTE_1STAGE
+                val norm = when {
+                    lower.contains("rmbg-1") || lower.contains("rmbg_1") || lower.contains("rmbg1") ->
+                        CustomNormPreset.CENTERED_ONE
+                    lower.contains("modnet") || lower.contains("u2net") || lower.contains("u2-net") ->
+                        CustomNormPreset.CENTERED_HALF
+                    else -> CustomNormPreset.IMAGENET
+                }
+                val headMode = if (
+                    outputCount > 1 &&
+                    (lower.contains("birefnet") || lower.contains("u2net") || lower.contains("u2-net") || lower.contains("isnet"))
+                ) {
+                    CustomOutputHeadMode.LAST_HEAD
+                } else {
+                    CustomOutputHeadMode.AUTO
+                }
+                val sizeDesc = if (isDynamicSpatial) "Dynamic(${inputW})" else "${inputW}x$inputH"
+                val layoutDesc = if (isNchw) "NCHW" else "NHWC"
+                CustomVisionSlotProfile(
+                    family = family,
+                    normPreset = norm,
+                    outputHeadMode = headMode,
+                    activationMode = CustomActivationMode.AUTO,
+                    inputSizeCap = CustomInputSizeCap.AUTO,
+                    invertMask = false,
+                    detectedSummary = "${family.label} • $layoutDesc $sizeDesc • $imageInputType"
+                )
+            } else {
+                val family = CustomModelFamily.SAM_1EMBED
+                val layoutDesc = if (isNchw) "NCHW" else "NHWC"
+                val sizeDesc = if (isDynamicSpatial) "Dynamic(${inputW})" else "${inputW}x$inputH"
+                CustomVisionSlotProfile(
+                    family = family,
+                    normPreset = CustomNormPreset.IMAGENET,
+                    outputHeadMode = CustomOutputHeadMode.AUTO,
+                    activationMode = CustomActivationMode.AUTO,
+                    inputSizeCap = CustomInputSizeCap.AUTO,
+                    invertMask = false,
+                    detectedSummary = "${family.label} • $layoutDesc $sizeDesc • $imageInputType"
+                )
             }
         }
-        for (pt in opts.points) {
-            h = h * 31 + (pt.x * 1000f).roundToInt()
-            h = h * 31 + (pt.y * 1000f).roundToInt()
-            h = h * 31 + pt.label
+
+        fun detectDefaultPairProfile(
+            encoderSpec: EncoderSpec,
+            decoderSpec: DecoderSpec,
+            nameHint: String = ""
+        ): CustomVisionSlotProfile {
+            val lower = nameHint.lowercase(Locale.US)
+            val embedCount = decoderSpec.embeddingInputs.size
+            val hasInterm = decoderSpec.embeddingInputs.keys.any {
+                val k = it.lowercase(Locale.US)
+                k.contains("interm") || k.contains("hq")
+            }
+            val family = when {
+                embedCount >= 3 || lower.contains("sam2") || lower.contains("sam_2") || lower.contains("sam2.1") ->
+                    CustomModelFamily.SAM_2_1_3EMBED
+                embedCount == 2 || hasInterm || lower.contains("hq") ->
+                    CustomModelFamily.SAM_HQ_2EMBED
+                else -> CustomModelFamily.SAM_1EMBED
+            }
+            val norm = if (encoderSpec.isPreprocessWrapper || (encoderSpec.imageRank == 3 && encoderSpec.isDynamicSpatial)) {
+                CustomNormPreset.SAM_RAW_255
+            } else {
+                CustomNormPreset.IMAGENET
+            }
+            val layoutDesc = if (encoderSpec.isNchw) "NCHW" else "NHWC"
+            val sizeDesc = "${encoderSpec.inputW}x${encoderSpec.inputH}"
+            return CustomVisionSlotProfile(
+                family = family,
+                normPreset = norm,
+                outputHeadMode = CustomOutputHeadMode.AUTO,
+                activationMode = CustomActivationMode.AUTO,
+                inputSizeCap = CustomInputSizeCap.AUTO,
+                invertMask = false,
+                detectedSummary = "${family.label} • $layoutDesc $sizeDesc • $embedCount embed(s)"
+            )
         }
-        return h
-    }
 
-    private fun computeBitmapHash(bmp: Bitmap): Int {
-        val sample = Bitmap.createScaledBitmap(bmp, 32, 32, false)
-        val px = IntArray(1024)
-        sample.getPixels(px, 0, 32, 0, 0, 32, 32)
-        if (sample !== bmp) sample.recycle()
-        var h = bmp.width * 31 + bmp.height
-        for (p in px) h = h * 31 + p
-        return h
-    }
-
-    fun clearMasksOnly() {
-        maskCache.clearMasksOnly()
-    }
-
-    fun clearCaches() {
-        lastCustomPairEmbedding = null
-        resetTemporalVideoStateLocked()
-        maskCache.clear()
-    }
-
-    fun release() {
-        runCatching { deepLabSegmenter?.close() }
-        runCatching { multiclassSegmenter?.close() }
-        runCatching { objectDetector?.close() }
-        runCatching { samEncoderSession?.close() }
-        runCatching { samDecoderSession?.close() }
-        runCatching { customPhotoSession?.close() }
-        runCatching { customPhotoPairBundle?.encoderSession?.close() }
-        runCatching { customPhotoPairBundle?.decoderSession?.close() }
-        runCatching { customVideoSession?.close() }
-        runCatching { customVideoPairBundle?.encoderSession?.close() }
-        runCatching { customVideoPairBundle?.decoderSession?.close() }
-        runCatching {
-            if (samScaled1024Bmp?.isRecycled == false) samScaled1024Bmp?.recycle()
+        fun resolveTargetInputDims(
+            baseW: Int,
+            baseH: Int,
+            isDynamicSpatial: Boolean,
+            cap: CustomInputSizeCap
+        ): Pair<Int, Int> {
+            if (!isDynamicSpatial) return baseW to baseH
+            return if (cap.maxDim > 0) {
+                cap.maxDim to cap.maxDim
+            } else {
+                baseW to baseH
+            }
         }
-        deepLabSegmenter = null
-        multiclassSegmenter = null
-        objectDetector = null
-        samEncoderSession = null
-        samDecoderSession = null
-        customPhotoSession = null
-        customPhotoSpec = null
-        customPhotoPairBundle = null
-        customVideoSession = null
-        customVideoSpec = null
-        customVideoPairBundle = null
-        lastCustomPairEmbedding = null
-        resetTemporalVideoStateLocked()
-        samScaled1024Bmp = null
-        samScaled1024Canvas = null
-        samPixels1024 = null
-        samTensorData1024 = null
-        samEmptyMaskInput = null
-        maskCache.clear()
-    }
 
-    companion object {
-        const val MODEL_DEEPLAB = "deeplab_v3.tflite"
-        const val MODEL_SELFIE_MULTICLASS = "selfie_multiclass_256x256.tflite"
-        const val MODEL_EFFICIENTDET = "efficientdet_lite0.tflite"
-        const val MODEL_EDGE_SAM_ENCODER = "edge_sam_3x_encoder.onnx"
-        const val MODEL_EDGE_SAM_DECODER = "edge_sam_3x_decoder.onnx"
+        fun computeLetterboxSize(srcW: Int, srcH: Int, targetW: Int, targetH: Int): Pair<Int, Int> {
+            val sw = srcW.coerceAtLeast(1).toFloat()
+            val sh = srcH.coerceAtLeast(1).toFloat()
+            val dw = targetW.coerceAtLeast(1)
+            val dh = targetH.coerceAtLeast(1)
+            val scale = min(dw.toFloat() / sw, dh.toFloat() / sh)
+            val validW = (sw * scale).roundToInt().coerceIn(1, dw)
+            val validH = (sh * scale).roundToInt().coerceIn(1, dh)
+            return validW to validH
+        }
+
+        fun resolveEffectiveNorm(
+            profile: CustomVisionSlotProfile,
+            defaultNorm: CustomNormPreset,
+            raw255Default: Boolean
+        ): CustomNormPreset {
+            if (profile.normPreset != CustomNormPreset.AUTO) return profile.normPreset
+            if (defaultNorm != CustomNormPreset.AUTO) return defaultNorm
+            return if (raw255Default) CustomNormPreset.SAM_RAW_255 else CustomNormPreset.IMAGENET
+        }
+
+        fun pickOutputHeadName(
+            candidates: List<String>,
+            profile: CustomVisionSlotProfile,
+            defaultHeadMode: CustomOutputHeadMode
+        ): String {
+            if (candidates.isEmpty()) return "output"
+            val mode = if (profile.outputHeadMode != CustomOutputHeadMode.AUTO) {
+                profile.outputHeadMode
+            } else {
+                defaultHeadMode
+            }
+            return when (mode) {
+                CustomOutputHeadMode.LAST_HEAD -> candidates.last()
+                CustomOutputHeadMode.FIRST_HEAD, CustomOutputHeadMode.AUTO -> candidates.first()
+            }
+        }
+
+        fun resolveEffectiveActivation(
+            profile: CustomVisionSlotProfile,
+            defaultMode: CustomActivationMode
+        ): CustomActivationMode {
+            return if (profile.activationMode != CustomActivationMode.AUTO) {
+                profile.activationMode
+            } else {
+                defaultMode
+            }
+        }
+
+        fun shouldTreatAsLogits(values: FloatArray, planeSize: Int = values.size): Boolean {
+            if (values.isEmpty()) return false
+            val sampleCount = min(values.size, planeSize.coerceAtLeast(1))
+            var minVal = Float.MAX_VALUE
+            var maxVal = -Float.MAX_VALUE
+            for (i in 0 until sampleCount) {
+                val v = values[i]
+                if (v < minVal) minVal = v
+                if (v > maxVal) maxVal = v
+            }
+            return minVal < -0.05f || maxVal > 1.05f
+        }
+
+        fun normConstants(preset: CustomNormPreset, raw255Float: Boolean = false): FloatArray {
+            if (raw255Float || preset == CustomNormPreset.SAM_RAW_255) {
+                return floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f)
+            }
+            return when (preset) {
+                CustomNormPreset.CENTERED_HALF -> {
+                    val inv = 1f / 127.5f
+                    floatArrayOf(127.5f, 127.5f, 127.5f, inv, inv, inv)
+                }
+                CustomNormPreset.CENTERED_ONE -> {
+                    val inv = 1f / 255f
+                    floatArrayOf(127.5f, 127.5f, 127.5f, inv, inv, inv)
+                }
+                CustomNormPreset.ZERO_TO_ONE -> {
+                    val inv = 1f / 255f
+                    floatArrayOf(0f, 0f, 0f, inv, inv, inv)
+                }
+                CustomNormPreset.SAM_RAW_255 -> floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f)
+                CustomNormPreset.AUTO, CustomNormPreset.IMAGENET -> {
+                    floatArrayOf(123.675f, 116.28f, 103.53f, 1f / 58.395f, 1f / 57.12f, 1f / 57.375f)
+                }
+            }
+        }
+
+        fun float16ToFloat(half: Short): Float {
+            val h = half.toInt() and 0xFFFF
+            val sign = (h and 0x8000) shl 16
+            val exp = (h ushr 10) and 0x1F
+            val mant = h and 0x3FF
+            val bits = when {
+                exp == 0 -> {
+                    if (mant == 0) {
+                        sign
+                    } else {
+                        var m = mant
+                        var e = 127 - 15 + 1
+                        while ((m and 0x400) == 0) {
+                            m = m shl 1
+                            e--
+                        }
+                        m = m and 0x3FF
+                        sign or (e shl 23) or (m shl 13)
+                    }
+                }
+                exp == 31 -> {
+                    sign or 0x7F800000 or (mant shl 13)
+                }
+                else -> {
+                    val e = exp - 15 + 127
+                    sign or (e shl 23) or (mant shl 13)
+                }
+            }
+            return java.lang.Float.intBitsToFloat(bits)
+        }
+
+        fun floatToFloat16(value: Float): Short {
+            val bits = java.lang.Float.floatToRawIntBits(value)
+            val sign = (bits ushr 16) and 0x8000
+            val exp = ((bits ushr 23) and 0xFF) - 127 + 15
+            var mant = bits and 0x7FFFFF
+            return when {
+                exp <= 0 -> {
+                    if (exp < -10) sign.toShort()
+                    else {
+                        mant = mant or 0x800000
+                        val shift = 14 - exp
+                        val halfMant = mant ushr shift
+                        (sign or halfMant).toShort()
+                    }
+                }
+                exp >= 31 -> (sign or 0x7C00).toShort()
+                else -> (sign or (exp shl 10) or (mant ushr 13)).toShort()
+            }
+        }
     }
 }
