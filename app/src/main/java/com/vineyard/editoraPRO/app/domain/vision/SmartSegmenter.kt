@@ -83,8 +83,8 @@ data class CustomModelTestResult(
  * - Tier 1 (Fast All-People MediaPipe): deeplab_v3.tflite (class 15) + selfie_multiclass_256x256.tflite (1 - class 0) with selfie-prioritized fusion.
  * - Tier 2 (Zero-Click Detection & Promptable HD Cutout): efficientdet_lite0.tflite + edge_sam_3x_encoder.onnx + edge_sam_3x_decoder.onnx.
  * - Optional Dual Custom Slots (Mutually Exclusive Lazy Loading, single .onnx OR 2-part encoder+decoder .onnx pair):
- *     * Slot 1 (Photo Detail): Universal 1-Stage Matting (BiRefNet-Lite, RMBG-1.4/2.0, IS-Net, U2-Net, MODNet, InSPyReNet) OR 2-Part SAM (SAM 2.1, HQ-SAM, EdgeSAM).
- *     * Slot 2 (Video Tracking): SAM 2.1 Tiny ONNX (loaded only when isImage == false).
+ *     * Slot 1 (Photo Detail / Universal Cutout): Universal 1-Stage Matting (BiRefNet-Lite, RMBG-1.4/2.0, IS-Net, U2-Net, MODNet, InSPyReNet) OR 2-Part SAM (SAM 2.1, HQ-SAM, EdgeSAM). Also acts as fallback for video frames if Slot 2 is empty.
+ *     * Slot 2 (Video Tracking): SAM 2.1 Tiny ONNX (loaded for video frames when configured).
  * - Interactive Mask Refiner: Bidirectional tracking + EdgeSAM/Custom point prompt injection + local color-aware circle snapping.
  */
 class SmartSegmenter(
@@ -319,11 +319,12 @@ class SmartSegmenter(
     }
 
     fun isDirectMattingSlot(isImage: Boolean): Boolean {
-        val path = if (isImage) customPhotoModelPath else customVideoModelPath
+        val usePhotoSlot = isImage || customVideoModelPath.isNullOrBlank()
+        val path = if (usePhotoSlot) customPhotoModelPath else customVideoModelPath
         if (path.isNullOrBlank()) return false
-        val profile = if (isImage) customPhotoProfile else customVideoProfile
+        val profile = if (usePhotoSlot) customPhotoProfile else customVideoProfile
         if (profile.isDirectMatting()) return true
-        val spec = if (isImage) customPhotoSpec else customVideoSpec
+        val spec = if (usePhotoSlot) customPhotoSpec else customVideoSpec
         return spec != null && !spec.hasPromptInputs
     }
 
@@ -491,8 +492,8 @@ class SmartSegmenter(
                 threshold = 0.5f,
                 preserveSoftAlpha = useSoftAlpha
             )
-            val activePath = if (isImage) customPhotoModelPath else customVideoModelPath
-            val activeProfile = if (isImage) customPhotoProfile else customVideoProfile
+            val activePath = if (isImage || customVideoModelPath.isNullOrBlank()) customPhotoModelPath else customVideoModelPath
+            val activeProfile = if (isImage || customVideoModelPath.isNullOrBlank()) customPhotoProfile else customVideoProfile
             val label = if (!activePath.isNullOrBlank()) {
                 activeProfile.detectedSummary.ifBlank { activeProfile.family.label }
             } else {
@@ -684,8 +685,9 @@ class SmartSegmenter(
             ortEnv = OrtEnvironment.getEnvironment()
         }
         val env = ortEnv ?: return@withLock null
+        val usePhotoSlot = isImage || customVideoModelPath.isNullOrBlank()
 
-        if (isImage) {
+        if (usePhotoSlot) {
             closeCustomVideoSessionLocked()
             unloadEdgeSamLocked()
 
@@ -1736,7 +1738,7 @@ class SmartSegmenter(
     /**
      * Tier 2 Step 2 & 3: Routes dynamically to optional Custom Slot 1 (1-Stage Universal Matte OR 2-Part SAM)
      * or Slot 2 (Video Tracking) with zero-RAM mutual exclusion, falling back seamlessly to
-     * built-in EdgeSAM ONNX -> Tier 1 MediaPipe if empty or on failure.
+     * Slot 1 on video frames when Slot 2 is empty, or built-in EdgeSAM ONNX -> Tier 1 MediaPipe if empty or on failure.
      */
     suspend fun getSamMask(
         source: Bitmap,
@@ -1754,10 +1756,11 @@ class SmartSegmenter(
             return@withContext MaskResult(w, h, FloatArray(w * h))
         }
 
-        val activeCustomPath = if (isImage) customPhotoModelPath else customVideoModelPath
-        val activeDecoderPath = if (isImage) customPhotoDecoderPath else customVideoDecoderPath
-        val activeProfile = if (isImage) customPhotoProfile else customVideoProfile
-        val customModelSig = computeCustomModelSignature(activeCustomPath, activeDecoderPath, isImage)
+        val usePhotoSlot = isImage || customVideoModelPath.isNullOrBlank()
+        val activeCustomPath = if (usePhotoSlot) customPhotoModelPath else customVideoModelPath
+        val activeDecoderPath = if (usePhotoSlot) customPhotoDecoderPath else customVideoDecoderPath
+        val activeProfile = if (usePhotoSlot) customPhotoProfile else customVideoProfile
+        val customModelSig = computeCustomModelSignature(activeCustomPath, activeDecoderPath, usePhotoSlot)
         val profileSig = activeProfile.signatureHash()
         val rawSourceHash = computeBitmapHash(source)
         val hasExplicitPrompts = promptOpts.boxes.isNotEmpty() || promptOpts.points.isNotEmpty()
@@ -1874,7 +1877,7 @@ class SmartSegmenter(
                     val customSlot = ensureCustomSessionLocked(isImage)
                     if (customSlot != null) {
                         val customStartMs = SystemClock.elapsedRealtime()
-                        val currentProfile = if (isImage) customPhotoProfile else customVideoProfile
+                        val currentProfile = if (usePhotoSlot) customPhotoProfile else customVideoProfile
                         val customMask = runCatching {
                             when (customSlot) {
                                 is ActiveCustomSlot.Single -> runCustomOnnxMaskLocked(
@@ -1904,16 +1907,19 @@ class SmartSegmenter(
                                 )
                             }
                         }.getOrElse { err ->
-                            onLog("Custom ${if (isImage) "Photo" else "Video"} inference failed (${err.message}); falling back to built-in EdgeSAM.")
+                            val slotName = if (usePhotoSlot) "Photo" else "Video"
+                            onLog("Custom $slotName inference failed (${err.message}); falling back to built-in EdgeSAM.")
                             initMutex.withLock {
-                                if (isImage) closeCustomPhotoSessionLocked() else closeCustomVideoSessionLocked()
+                                if (usePhotoSlot) closeCustomPhotoSessionLocked() else closeCustomVideoSessionLocked()
                             }
                             null
                         }
 
                         if (customMask != null) {
                             val customElapsed = SystemClock.elapsedRealtime() - customStartMs
-                            onLog("Slot ${if (isImage) 1 else 2} Custom ${if (isImage) "Photo" else "Video"} (${w}x${h}) completed in ${customElapsed}ms")
+                            val slotNum = if (usePhotoSlot) 1 else 2
+                            val slotName = if (usePhotoSlot) "Photo" else "Video"
+                            onLog("Slot $slotNum Custom $slotName (${w}x${h}) completed in ${customElapsed}ms")
                             var refined = customMask
                             if (trackedPins.isNotEmpty()) {
                                 refined = MaskPatchTracker.applyColorAwareRefinement(refined, workBmp, trackedPins)
@@ -2029,15 +2035,17 @@ class SmartSegmenter(
                         isImage = isImage
                     )
                 }.getOrElse { err ->
+                    val usePhoto = isImage || customVideoModelPath.isNullOrBlank()
                     onLog("Custom 1-stage inference failed (${err.message}); falling back to EdgeSAM.")
                     initMutex.withLock {
-                        if (isImage) closeCustomPhotoSessionLocked() else closeCustomVideoSessionLocked()
+                        if (usePhoto) closeCustomPhotoSessionLocked() else closeCustomVideoSessionLocked()
                     }
                     null
                 } ?: return@withLock null
 
                 val elapsed = SystemClock.elapsedRealtime() - startMs
-                onLog("Slot ${if (isImage) 1 else 2} 1-Stage Matte (${rawOutW}x${rawOutH}) completed in ${elapsed}ms")
+                val slotNum = if (isImage || customVideoModelPath.isNullOrBlank()) 1 else 2
+                onLog("Slot $slotNum 1-Stage Matte (${rawOutW}x${rawOutH}) completed in ${elapsed}ms")
                 maskCache.putRawAlphaMask(rawSourceHash, customModelSig, profileSig, computed)
                 computed
             } ?: return null
@@ -3160,11 +3168,11 @@ class SmartSegmenter(
 
     private fun floatToFloat16(value: Float): Short = CustomOnnxModelAdapter.floatToFloat16(value)
 
-    private fun computeCustomModelSignature(path: String?, decoderPath: String?, isImage: Boolean): Int {
+    private fun computeCustomModelSignature(path: String?, decoderPath: String?, isPhotoSlot: Boolean): Int {
         if (path.isNullOrBlank()) return 0
         val file = File(path)
         if (!file.exists()) return 0
-        var h = if (isImage) 101 else 203
+        var h = if (isPhotoSlot) 101 else 203
         h = h * 31 + path.hashCode()
         h = h * 31 + file.length().hashCode()
         h = h * 31 + file.lastModified().hashCode()
