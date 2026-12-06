@@ -466,9 +466,13 @@ class QuickJsRunner(
 
         instance.define("__hostAsync") {
             asyncFunction("seekClip") { args ->
-                val idx = parseClipIndex(str(args, 0))
-                if (idx != null) seekClip(idx, num(args, 1))
-                null
+                val handle = str(args, 0)
+                val idx = parseClipIndex(handle)
+                if (idx != null) {
+                    getFrame(idx, num(args, 1))
+                } else {
+                    handle.ifBlank { null }
+                }
             }
             asyncFunction("getFrame") { args ->
                 val handle = str(args, 0)
@@ -972,7 +976,7 @@ class QuickJsRunner(
             return ResolvedBitmap(bmp, isTemporary = !isImg, isImage = isImg)
         }
         val clipIdx = parseClipIndex(raw) ?: return null
-        val t = clipSeekTimes[clipIdx] ?: 0f
+        val t = clipSeekTimes[clipIdx] ?: if (isRenderingFrame) currentRenderTSec else 0f
         val bmp = extractClipBitmapSync(clipIdx, t)?.takeIf { !it.isRecycled } ?: return null
         val isImg = clipsList.getOrNull(clipIdx)?.isImage == true
         return ResolvedBitmap(bmp, isTemporary = !isImg, isImage = isImg)
@@ -990,7 +994,7 @@ class QuickJsRunner(
             key = raw
         } else {
             clipIdx = parseClipIndex(raw) ?: return null
-            t = clipSeekTimes[clipIdx] ?: 0f
+            t = clipSeekTimes[clipIdx] ?: if (isRenderingFrame) currentRenderTSec else 0f
             val isImg = clipsList.getOrNull(clipIdx)?.isImage == true
             key = if (isImg) "__frame_${clipIdx}_img" else "__frame_${clipIdx}_${(t * 24f).roundToInt()}"
         }
@@ -1203,16 +1207,22 @@ class QuickJsRunner(
         val resolved = resolveSourceBitmapInternal(clipIndexOrHandle)
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
+        val safeSrc = if (!shouldRecycle && bmp.width == safeW && bmp.height == safeH) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp
+        } else {
+            bmp
+        }
         return try {
             recordRawMaskSource(bmp, currentRenderTSec)
             smartSegmenter.getMediaPipeMask(
-                source = bmp,
+                source = safeSrc,
                 outW = safeW,
                 outH = safeH,
                 pins = activeMaskPins,
                 tSec = currentRenderTSec
             )
         } finally {
+            if (safeSrc !== bmp && !safeSrc.isRecycled) safeSrc.recycle()
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
         }
     }
@@ -1230,10 +1240,15 @@ class QuickJsRunner(
         val resolved = resolveSourceBitmapInternal(clipIndexOrHandle)
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
+        val safeMaskSrc = if (bmp.width == safeW && bmp.height == safeH) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp
+        } else {
+            bmp
+        }
         return try {
             recordRawMaskSource(bmp, currentRenderTSec)
             val mask = smartSegmenter.getMediaPipeMask(
-                source = bmp,
+                source = safeMaskSrc,
                 outW = safeW,
                 outH = safeH,
                 pins = activeMaskPins,
@@ -1245,6 +1260,7 @@ class QuickJsRunner(
             surfaceIsImage[handle] = resolved?.isImage ?: allClipsAreImages()
             handle
         } finally {
+            if (safeMaskSrc !== bmp && !safeMaskSrc.isRecycled) safeMaskSrc.recycle()
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
         }
     }
@@ -1261,10 +1277,15 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         val isImageSource = resolved?.isImage ?: inferIsImageSource(clipIndexOrHandle) ?: allClipsAreImages()
+        val safeSrc = if (!shouldRecycle && bmp.width == safeW && bmp.height == safeH) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp
+        } else {
+            bmp
+        }
         return try {
             recordRawMaskSource(bmp, currentRenderTSec)
             smartSegmenter.getSamMask(
-                source = bmp,
+                source = safeSrc,
                 outW = safeW,
                 outH = safeH,
                 promptOpts = promptOpts,
@@ -1273,6 +1294,7 @@ class QuickJsRunner(
                 isImage = isImageSource
             )
         } finally {
+            if (safeSrc !== bmp && !safeSrc.isRecycled) safeSrc.recycle()
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
         }
     }
@@ -1292,10 +1314,15 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         val isImageSource = resolved?.isImage ?: inferIsImageSource(clipIndexOrHandle) ?: allClipsAreImages()
+        val safeMaskSrc = if (bmp.width == safeW && bmp.height == safeH) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp
+        } else {
+            bmp
+        }
         return try {
             recordRawMaskSource(bmp, currentRenderTSec)
             val mask = smartSegmenter.getSamMask(
-                source = bmp,
+                source = safeMaskSrc,
                 outW = safeW,
                 outH = safeH,
                 promptOpts = promptOpts,
@@ -1317,6 +1344,7 @@ class QuickJsRunner(
             surfaceIsImage[handle] = isImageSource
             handle
         } finally {
+            if (safeMaskSrc !== bmp && !safeMaskSrc.isRecycled) safeMaskSrc.recycle()
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
         }
     }
