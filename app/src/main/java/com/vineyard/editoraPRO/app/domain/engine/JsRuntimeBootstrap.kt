@@ -286,7 +286,8 @@ object JsRuntimeBootstrap {
               return _wrapCanvasHandle(handle);
             },
             seekClip: async function(media, timeSec) {
-              await __hostAsync.seekClip(_toHandle(media), Number(timeSec) || 0);
+              const h = await __hostAsync.seekClip(_toHandle(media), Number(timeSec) || 0);
+              return h ? _wrapCanvasHandle(h) : media;
             },
             getFrame: async function(media, timeSec) {
               const h = await __hostAsync.getFrame(_toHandle(media), Number(timeSec) || 0);
