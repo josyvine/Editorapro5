@@ -58,7 +58,8 @@ class VideoExporter(private val context: Context) {
     ): ExportResult = withContext(Dispatchers.Default) {
         val outW = (width and 1.inv()).coerceAtLeast(16)
         val outH = (height and 1.inv()).coerceAtLeast(16)
-        val safeFps = fps.coerceIn(10, 60)
+        val safeFps = fps.coerceIn(2, 60)
+        val codecFrameRate = max(safeFps, 10)
         val safeDur = durationSec.coerceAtLeast(0.5f)
         val totalFrames = ceil(safeDur * safeFps).toInt().coerceAtLeast(1)
 
@@ -79,7 +80,7 @@ class VideoExporter(private val context: Context) {
                     val sFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
                         setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                         setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, codecFrameRate)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                     }
                     val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
@@ -111,7 +112,7 @@ class VideoExporter(private val context: Context) {
                 val vFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, codecFrameRate)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 }
                 videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
@@ -430,7 +431,7 @@ class VideoExporter(private val context: Context) {
         val res = exportVideo(
             width = qaW,
             height = qaH,
-            fps = 12,
+            fps = 3,
             durationSec = durationSec,
             audioBuffer = null,
             filePrefix = "qa_preview",
